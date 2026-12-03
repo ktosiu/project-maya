@@ -32,6 +32,7 @@ import base64
 import bisect
 import hashlib
 import hmac
+import http.client
 import codecs
 import itertools
 import json
@@ -286,9 +287,49 @@ QUEUE_WARN_S = 60.0
 
 
 # ------------------------------------------------------------------------------------------------ engines
+
+def _canonicalize_chat_request(req):
+    """Canonicalize tool order, nested tool schema keys, and duplicate leading system messages
+    to maximize exact-prefix KV cache reuse across concurrent agents (ContextPilot, arXiv:2511.03475).
+    Opt-out via MAYA_CANONICALIZE_TOOLS=0. Fail-open on malformed inputs."""
+    if os.environ.get("MAYA_CANONICALIZE_TOOLS", "1") in ("0", "false", "off"):
+        return req
+    if not isinstance(req, dict):
+        return req
+    tools = req.get("tools")
+    if isinstance(tools, list) and tools:
+        def _tname(t):
+            if not isinstance(t, dict):
+                return ""
+            fn = t.get("function")
+            if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+                return fn["name"]
+            return t.get("name") if isinstance(t.get("name"), str) else ""
+        try:
+            norm = [json.loads(json.dumps(t, sort_keys=True)) if isinstance(t, dict) else t for t in tools]
+            norm.sort(key=_tname)
+            req["tools"] = norm
+        except Exception:
+            pass
+    msgs = req.get("messages")
+    if isinstance(msgs, list) and len(msgs) > 1:
+        lead = []
+        idx = 0
+        while idx < len(msgs):
+            m = msgs[idx]
+            if not isinstance(m, dict) or m.get("role") not in ("system", "developer"):
+                break
+            if not lead or json.dumps(lead[-1], sort_keys=True) != json.dumps(m, sort_keys=True):
+                lead.append(m)
+            idx += 1
+        if len(lead) < idx:
+            req["messages"] = lead + msgs[idx:]
+    return req
+
 class Engine(Protocol):
     max_context: int
-    def generate(self, ids: list[int], max_new: int, sampling: dict, cancel: threading.Event) -> Iterator[int]: ...
+    def generate(self, ids: list[int], max_new: int, sampling: dict, cancel: threading.Event,
+                 prefill: bool = False) -> Iterator[int]: ...
 
 
 PEAK_MIN_TOKENS = 32   # the Monitor's peak decode speed: answers this long or longer (a few tokens' speed says little)
@@ -313,9 +354,13 @@ class MockEngine:
         # the only token its row has (logprobs)
         self.info = {"logit_bias": 1, "logprobs": TOP_LOGPROBS_MAX}
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill=False):
         self.last_prompt = list(ids)
         self.last_embeddings = embeddings
+        if prefill:                                    # a prompt-only turn: the prompt is all this engine would read
+            self.last = {"generated": 0, "prompt_tokens": len(ids), "prompt_ms": len(ids) * 0.5, "decode_ms": 0.0,
+                         "finish": "stop", "reused": 0}
+            return
         if len(self.scripts) > 1:
             self.script = self.scripts[min(self.turns, len(self.scripts) - 1)]
             self.turns += 1
@@ -526,6 +571,12 @@ class EngineFault(EngineDied):
         self.partial_text, self.partial_reasoning = "", ""
 
 
+class PrefillOnlyUnsupported(RuntimeError):
+    """A prompt-only request (`prompt_only: true`) on an engine without the `prefill=1` GEN key: a 501, never a normal
+    request's error.  The engine either answers `ERR unsupported command`, or - the older engines, whose GEN parser
+    ignores a key it does not know - reads the prompt and generates the one token the line allows."""
+
+
 # A request that is not streamed and whose answer the engine stopped on an error (EngineFault): 422 with type
 # "engine_error" and the text written so far - not a 5xx, 408, 409 or 429, which the OpenAI and Anthropic SDKs send
 # again by themselves (the same long request, minutes of decode, for an error the client should see)
@@ -534,6 +585,19 @@ ENGINE_ERROR_STATUS = 422
 # maya-ds4's END line (ahead of the request's DONE) carries the decode's own reason since #827 - the failed call, the
 # position: "END a GPU's state is unknown after this request (<reason>) - the engine ends (exit 3); ..."
 END_REASON = re.compile(r"after this request \((.*)\) - the engine ends")
+
+# A request that only reads its prompt (`prompt_only: true`; usually with `max_tokens: 0`) on an engine without the
+# prefill=1 GEN key: this body, HTTP 501, and the next request starts no engine.  A plain max_tokens: 0 keeps its old
+# meaning - "until the context is full" (Service.prepare) - for clients that already sent it that way.
+PREFILL_UNSUPPORTED = "prefill-only is not supported by this engine build"
+PREFILL_UNSUPPORTED_STATUS = 501
+
+
+def prompt_only_request(req: dict) -> bool:
+    """Whether a request asks to only read its prompt: `"prompt_only": true`.  `max_tokens: 0` alone does NOT (it has
+    meant "until the context is full" since before prompt-only existed); together they are the intended spelling."""
+    v = req.get("prompt_only")
+    return v is True or (isinstance(v, str) and v.strip().lower() in ("1", "true", "yes", "on"))
 
 
 def with_partial(items, text_of):
@@ -824,6 +888,19 @@ def web_ui_setting(cfg: dict | None, env=None) -> bool:
     if v is not None and str(v).strip():
         return str(v).strip().lower() in on
     v = (cfg or {}).get("web_ui")
+    return bool(v) if v is not None else True
+
+
+def metrics_setting(cfg: dict | None, env=None) -> bool:
+    """The metrics and telemetry (GET /metrics and /metrics/prometheus, the /dash dashboard, its collector and the
+    hardware sampler): on unless the run config has "metrics": false or MAYA_METRICS says 0 / off / false / no /
+    never - the API without the Monitor; the environment, when set, wins over the config."""
+    on = ("1", "on", "true", "yes")
+    env = os.environ if env is None else env
+    v = maya_names.lookup(env, "MAYA_METRICS")
+    if v is not None and str(v).strip():
+        return str(v).strip().lower() in on
+    v = (cfg or {}).get("metrics")
     return bool(v) if v is not None else True
 
 
@@ -1149,6 +1226,43 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             print(f"[maya] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
 
 
+def _wake_gpus(timeout_s: float = 15.0, settle_s: float = 0.35) -> bool:
+    """Wake the AMD cards before an engine starts (Linux sysfs): after the ROCm 10.2 upgrade an idle R9700 enters
+    runtime-PM suspend, and a suspended card returns EBUSY on power1_cap - which the engine's fail-closed powercap
+    check reads as its very first act and FATALs on.  `amd-smi static --limit` wakes every card; then each AMD card's
+    power1_cap is read, up to five attempts (a fresh amd-smi each) with a 0.2 s pause between them.  Best effort:
+    never raises, True when every cap was read."""
+    caps = []
+    for vendor in Path("/sys/class/drm").glob("card*/device/vendor"):
+        try:
+            if vendor.read_text(encoding="ascii").strip().lower() != "0x1002":
+                continue
+        except OSError:
+            continue
+        caps.extend(str(p) for p in vendor.parent.glob("hwmon/hwmon*/power1_cap"))
+    if not caps:                                        # (no AMD card: nothing to wake)
+        return True
+
+    def readable(path: str) -> bool:
+        try:
+            with open(path, encoding="ascii") as f:
+                f.read()
+            return True
+        except OSError:
+            return False
+
+    for attempt in range(5):
+        try:
+            subprocess.run(["amd-smi", "static", "--limit"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=timeout_s)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        time.sleep(settle_s if attempt == 0 else 0.2)
+        if all(readable(p) for p in caps):
+            return True
+    return False
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1175,6 +1289,7 @@ class StrataEngine:
                              daemon=True).start()
         if Path(str(exe)).stem.lower() == "maya-hy4":   # (the Models page: the cards' VRAM in use without the engine's own)
             models.hy4_note_before_start()
+        _wake_gpus()
         self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
         track_spawned(self.proc)
@@ -1188,7 +1303,11 @@ class StrataEngine:
         self._tls = threading.local()                   # the request this thread is generating (pause())
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
+        self.host = None                 # INFO hostram_* + HOSTRAM lines: host RAM by consumer (the dashboard's card)
+        self._host_open = False          # ... the block being read is the complete one (a new hostram_total starts it)
         self.vram = []                   # VRAM lines: what each part holds on its GPU (the Monitor's GPU map)
+        self.profile_last = None         # the last PROFILE line (DS4_PROF: a finished request's prompt GPU time by stage)
+        self.profile_recent = collections.deque(maxlen=50)   # ... and the last 50, newest last (GET /metrics)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total, reuse, ms) prompt progress while a prompt is read, from PP lines
         try:                             # a ready-made engine's BUILD.json says its version
@@ -1199,15 +1318,23 @@ class StrataEngine:
             if line.startswith("NOTE "):
                 print("[maya] " + line[5:].strip(), flush=True)
             if line.startswith("INFO "):
+                if self._hostram_info(line):        # (a new host-RAM block; not an INFO key=value fact besides)
+                    continue
                 for kv in line.split()[1:]:
                     k, eq, v = kv.partition("=")
                     if not eq or not k:      # (a sentence after INFO - maya-ik2's "INFO hand-offs between GPUs: ..."
                         continue             #  - is not facts: its words were the engine card's keys)
                     self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+            if line.startswith("HOSTRAM "):
+                self._hostram_item(line)
+                continue
             if line.startswith("VRAM "):
                 part = gpu_map.parse(line)
                 if part:
                     self.vram.append(part)
+            if line.startswith("PROFILE "):
+                self._parse_profile(line)               # (a start that profiles itself; requests' lines: _pump)
+                continue
             if line.startswith("READY"):
                 f = line.split()
                 self.max_context = int(f[1])
@@ -1259,6 +1386,49 @@ class StrataEngine:
             self.info["kv_ctx"] = max(c for c, _ in per.values())
             self.info["kv_gb"] = round(sum(g for _, g in per.values()), 3)
 
+    def _hostram_info(self, line: str) -> bool:
+        """`INFO hostram_total=<b> hostram_used=<b> hostram_rss=<b>` (maya-ds4): start a host-RAM block.
+
+        The engine prints one block at startup and one after every finished request, each a total line followed by
+        `HOSTRAM <name> <bytes>` lines.  A new total line starts a new block; a short or malformed one leaves the last
+        complete block in place (engine.host stays None until a complete one arrives).  Returns True for a host-RAM
+        INFO line even when it is not complete, so it is not also kept as a generic INFO fact.
+        """
+        fields = {}
+        for kv in line.split()[1:]:
+            k, _, v = kv.partition("=")
+            if k.startswith("hostram_"):
+                fields[k] = v
+        if "hostram_total" not in fields and "hostram_used" not in fields and "hostram_rss" not in fields:
+            return False
+        try:
+            total = int(fields["hostram_total"])
+            used = int(fields["hostram_used"])
+            rss = int(fields["hostram_rss"])
+        except (KeyError, ValueError):
+            self._host_open = False                    # (an incomplete total line: keep the last complete block)
+            return True
+        self.host = {"total": total, "used": used, "rss": rss, "items": []}
+        self._host_open = True
+        return True
+
+    def _hostram_item(self, line: str) -> None:
+        """`HOSTRAM <name> <bytes>`: one component of the block the last complete hostram_total line started.
+
+        The component's bytes are what the engine holds (not a capacity), so they are kept as given.  A line that
+        arrives without a block (or after an incomplete one) is ignored; the order the engine sent them is kept.
+        """
+        f = line.split()
+        if len(f) < 3:
+            return
+        try:
+            n = int(f[2])
+        except ValueError:
+            return
+        if not self._host_open or self.host is None:
+            return
+        self.host = {**self.host, "items": self.host["items"] + [{"name": f[1], "bytes": n}]}
+
     def set_context(self, n: int):
         """The next start's context: --max-context in the command (restart() runs it)."""
         exe, args, cwd, log, env = self.spawn
@@ -1300,6 +1470,14 @@ class StrataEngine:
             if line.startswith("VRAM "):
                 self._vram_line(line)
                 continue
+            if line.startswith("INFO ") and self._hostram_info(line):
+                continue                                # (a host-RAM block after a request; the dashboard reads it)
+            if line.startswith("HOSTRAM "):
+                self._hostram_item(line)
+                continue                                # (its components: for /metrics, not a request's queue)
+            if line.startswith("PROFILE "):
+                self._parse_profile(line)
+                continue                                # (DS4_PROF's per-request stage times: for /metrics)
             # END (maya-ds4, ahead of a request's DONE): a GPU's state is unknown and the engine ends once that DONE
             # is out - taken as ended now, so the next request, even one already waiting, starts a fresh engine
             # instead of writing to this one while it exits
@@ -1574,6 +1752,40 @@ class StrataEngine:
                           + ((f"; more in the engine's log ({log})" if why else
                               f"; the reason is in the engine's log ({log})") if log else ""), restarts=gone)
 
+    # PROFILE req=<n> rows=<r> prompt_ms=<f> attn_ms=<f> between_ms=<f> experts_ms=<f> route_ms=<f> (DS4_PROF, one line
+    # a finished request, before its DONE): the prompt's GPU time by stage, every device's summed, and its rows
+    PROFILE_FIELDS = ("req", "rows", "prompt_ms", "attn_ms", "between_ms", "experts_ms", "route_ms")
+
+    def _parse_profile(self, line: str) -> None:
+        """One PROFILE line into engine.profile_last and engine.profile_recent (the last 50).  A partial or malformed
+        line - a start that printed half of one, an engine from before the fields - is ignored whole: the last complete
+        record stays, and a server whose engine never prints one reports None / [].  Unknown fields are ignored."""
+        f = line.split()
+        if not f or f[0] != "PROFILE":
+            return
+        rec = {}
+        for kv in f[1:]:
+            k, sep, v = kv.partition("=")
+            if not sep or k not in self.PROFILE_FIELDS or k in rec:
+                continue
+            try:
+                if k in ("req", "rows"):
+                    rec[k] = int(v)
+                else:
+                    x = float(v)
+                    if not math.isfinite(x):
+                        return
+                    rec[k] = x
+            except ValueError:
+                return                                  # (a field that cannot be read: the line is not usable)
+        if len(rec) != len(self.PROFILE_FIELDS):
+            return
+        self.profile_last = rec
+        recent = getattr(self, "profile_recent", None)
+        if recent is None:
+            recent = self.profile_recent = collections.deque(maxlen=50)
+        recent.append(rec)
+
     def _parse_stat(self, line):
         """STAT key=value ... (the GLM engine, every few tokens): live expert-tier counters for the Monitor."""
         st = {}
@@ -1739,20 +1951,24 @@ class StrataEngine:
         so a line without the key is the line - and the answer - as before).  An engine without a direction ignores it."""
         return " ablate=1" if sampling.get("ablate") is True else ""
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill=False):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
-        has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
+        has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new.
+        `prefill` (a prompt-only turn): the GEN line carries `prefill=1`; the engine reads and keeps the prompt, makes
+        no token, and answers the normal DONE (generated 0).  max_new is then 1 as sent, and engines that do not know
+        the key ignore it - the caller sees the token their DONE reports."""
         if self.multi:
-            yield from self._generate_multi(ids, max_new, sampling, cancel, embeddings)
+            yield from self._generate_multi(ids, max_new, sampling, cancel, embeddings, prefill)
             return
         ends0 = self._asked_end()                         # (_ended_itself: what the server asked of the engine)
         self.__dict__.setdefault("_paused", set()).discard(None)
         self.progress = None
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        extra = " prefill=1" if prefill else ""
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})}{extra} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}{extra}"
         try:
             turn_mark("gen_start")
             if prompt_memo_on():
@@ -1947,7 +2163,7 @@ class StrataEngine:
         except OSError:
             pass
 
-    def _generate_multi(self, ids, max_new, sampling, cancel, embeddings=None):
+    def _generate_multi(self, ids, max_new, sampling, cancel, embeddings=None, prefill=False):
         """generate() on an engine that runs several conversations: this request's GEN carries rid=<id>, its lines come
         back through its own queue (_route), and STOP <id> ends it alone."""
         rid = next(self._rids)
@@ -1959,7 +2175,7 @@ class StrataEngine:
         self._tls.progress = None                       # (own_progress: this request's, from its own PP lines)
         self.progress = None
         self.prefill_tok_s_mean = None
-        keys = self.sampling_keys(sampling or {}) + f" rid={rid}"
+        keys = self.sampling_keys(sampling or {}) + f" rid={rid}" + (" prefill=1" if prefill else "")
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
         try:
@@ -3116,6 +3332,7 @@ class Service:
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.fifo = FairLock()
         self.stopping = False            # the server is ending: a request still queued is refused, not started
+        self._prefill_unsupported = False   # this engine build lacks prefill=1: logged once, prompt-only answers 501
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.response_limits = limits_from_env()
@@ -3976,8 +4193,9 @@ class Service:
         return "\n".join(out) + "\n"
 
     def start_telemetry(self):
-        """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
-        if getattr(self, "telemetry", None) is None:
+        """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too.
+        With the feature off ("metrics": false or MAYA_METRICS=0) the sampler is not started (the queue watch is)."""
+        if getattr(self, "telemetry", None) is None and getattr(self, "metrics_enabled", True):
             from serve.telemetry import Telemetry
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
@@ -4110,6 +4328,11 @@ class Service:
                   "images": self.vision is not None,
                   **dict(getattr(self.engine, "info", {}) or {}), "maya_version": MAYA_VERSION,
                   "trained_context": self.trained_context,
+                  # the engine's host RAM by consumer (INFO hostram_* + HOSTRAM lines; None: an engine without them)
+                  "host": getattr(self.engine, "host", None),
+                  # DS4_PROF's PROFILE lines (an engine without them: null / [])
+                  "profile_last": getattr(self.engine, "profile_last", None),
+                  "profile_recent": list(getattr(self.engine, "profile_recent", None) or []),
                   **({"dspark": self.dspark} if self.dspark is not None else {})}
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
         engine["speculation"] = speculation_modes(engine, lookup=self.lookup)
@@ -4283,6 +4506,14 @@ class Service:
                                    "first_waited_s": round(self.fifo.oldest_wait(), 1),
                                    "places": self.fifo.capacity},
                          "last_request_at": int(last_at) if last_at else None},
+            "kv_replay": {
+                "enabled": bool(os.getenv("DS4_KV_REPLAY_PROD") or os.getenv("DS4_KV_REPLAY")),
+                "profile": "prod" if os.getenv("DS4_KV_REPLAY_PROD") else ("manual" if os.getenv("DS4_KV_REPLAY") else None),
+                "static_placement": bool(os.getenv("DS4_CACHE_STATIC") or os.getenv("DS4_KV_REPLAY_PROD")),
+                "state_gb": float(os.getenv("DS4_KV_STATE_GB") or 8),
+                "live": (lambda p: json.load(open(p)) if os.path.exists(p) else None)(
+                    os.getenv("DS4_KV_STATS_FILE") or "/tmp/ds4-kv-replay-stats"),
+            },
             "last_timings": last_t,
             "machine": {
                 "at": int(time.time()),
@@ -5155,6 +5386,15 @@ class Service:
             if guard.events and guard.events[-1].kind == loop_guard.STOP:
                 yield LOOP_STOP                         # (run(): the answer ends here, finish "stop")
 
+    def _prefill_missing(self, why: str) -> None:
+        """An engine build without the prefill=1 GEN key: say so once, quietly - prompt-only requests then get a 501
+        and normal requests are untouched (a plain GEN is what they always sent)."""
+        with self.status_lock:
+            first, self._prefill_unsupported = not self._prefill_unsupported, True
+        if first:
+            print(f"[maya] prompt-only is not supported by this engine build ({why}); prompt-only requests answer "
+                  f"{PREFILL_UNSUPPORTED_STATUS} until it is updated. Normal requests are not affected.", flush=True)
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  Inkling 2's
         hidden thinking (prepare: a picture with thinking off, IK2_HIDDEN_THINK) has its reasoning events left out."""
@@ -5280,6 +5520,40 @@ class Service:
                     self.last_request_at = time.time()
                 before = getattr(self.engine, "last", None)
                 last_print = time.time()
+                if (sampling or {}).get("_prefill_only") is True:
+                    # PREFILL-ONLY (`prompt_only: true`): one GEN with max_new 1 and prefill=1 - the engine reads and
+                    # keeps the prompt (KV / prefix cache) and answers the usual DONE with generated 0.  The answer
+                    # carries that DONE's prompt clock and no tokens.  A build without the key is a 501, below.
+                    finish, n = "stop", 0
+                    gen = self.engine.generate(ids, 1, sampling, cancel, prefill=True)
+                    try:
+                        for _ in gen:                  # (an older engine sends the one token its line allowed)
+                            pass
+                    except ValueError as e:
+                        if "unsupported" in str(e).lower():
+                            self._prefill_missing(str(e))
+                            counted = False            # (a 501, not a served request: no history row or totals)
+                            finish = "error"
+                            raise PrefillOnlyUnsupported(PREFILL_UNSUPPORTED) from e
+                        raise
+                    finally:
+                        gen.close()
+                    done = getattr(self.engine, "last", None) or {}
+                    if int(done.get("generated") or 0) > 0:
+                        # an older build ignores a GEN key it does not know: it read the prompt and generated the one
+                        # token; this request cannot answer as a prompt-only one.  Say so once - a normal request
+                        # sends no prefill=1 and is not affected.
+                        self._prefill_missing(f"it generated {done['generated']} token(s) for prefill=1")
+                        counted = False
+                        finish = "error"
+                        raise PrefillOnlyUnsupported(PREFILL_UNSUPPORTED)
+                    if cancel.is_set():
+                        finish = "cancel"
+                    timings = request_timings(len(ids), 0, done)
+                    yield "done", {"finish": finish, "completion_tokens": 0,
+                                   "reused": int(done.get("reused") or 0), "timings": timings,
+                                   "stop_sequence": None}
+                    return
                 # the thinking budget goes to the engine with the request: a reasoning block still open after that many
                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode
                 in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too, #786)
@@ -7024,8 +7298,97 @@ def make_handler(svc: Service):
             elif self._authorized():
                 self._json(404, {"error": {"message": "not found"}})
 
+        def _dash_proxy(self, head=False):
+            """The metrics dashboard on this server's own origin: /dash* -> the collector on this port's unix socket.
+
+            obs/collector.py runs as this server's child and answers GET /, /health, /api/series and /api/requests on
+            /tmp/maya-dash-<port>.sock; the /dash prefix is stripped and the query string kept, so
+            /dash/api/series?... reaches the collector's /api/series?...  No second TCP port: the dashboard lives on
+            this server's port alone."""
+            target = self.path[len("/dash"):] or "/"
+            if not target.startswith("/"):
+                target = "/" + target
+            try:
+                port = int(svc.listen[1])
+                sock_path = dash_socket_path(port)
+            except (AttributeError, IndexError, TypeError, ValueError):
+                self._json(503, {"error": {"message":
+                           "metrics dashboard is unavailable: this server has no listen port"}})
+                return
+            conn = _UnixHTTPConnection(sock_path, timeout=10)
+            try:
+                conn.request("GET", target)     # HEAD upstream too: the collector has no do_HEAD of its own
+                reply = conn.getresponse()
+                status = reply.status
+                ctype = reply.getheader("Content-Type") or "application/octet-stream"
+                body = reply.read()
+            except (OSError, http.client.HTTPException) as exc:
+                # the collector is down: a soft 503 (with JSON) instead of a dropped connection
+                self._json(503, {"error": {"message": (
+                    "metrics dashboard collector is not running (unix socket %s: %s)" % (sock_path, exc))}})
+                return
+            finally:
+                conn.close()
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head:
+                self.wfile.write(body)
+
+        def _dash(self, head=False):
+            """The dashboard on this server's own origin, when the feature is on.
+
+            /dash is the page the release ships (serve/web/metrics.html) when it has one, else the collector's own
+            page as before; only /dash/api/* and /dash/health go to the collector on this port's unix socket.  With
+            "metrics": false (or MAYA_METRICS=0) the whole dashboard answers 404, and no collector was started."""
+            if not getattr(svc, "metrics_enabled", True):
+                if head:
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self._json(404, {"error": {"message": (
+                        "metrics are off (\"metrics\": false or MAYA_METRICS=0 turns /metrics and /dash off)")}})
+                return
+            path = self.path.split("?")[0].rstrip("/")
+            page = ROOT / "serve" / "web" / "metrics.html"
+            if page.is_file():
+                if path == "/dash":
+                    body = page.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    if not head:
+                        self.wfile.write(body)
+                    return
+                if path != "/dash/health" and not path.startswith("/dash/api/"):
+                    if head:
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    else:
+                        self._json(404, {"error": {"message": "not found"}})
+                    return
+            self._dash_proxy(head=head)
+
+        def do_HEAD(self):
+            # only the dashboard answers HEAD; every other path keeps BaseHTTPRequestHandler's 501 (no HEAD routes here)
+            raw = self.path.split("?")[0].rstrip("/")
+            if raw == "/dash" or raw.startswith("/dash/"):
+                self._dash(head=True)
+            else:
+                self.send_error(501, "Unsupported method ('HEAD')")
+
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
+            if path == "/dash" or path.startswith("/dash/"):
+                # same-origin dashboard: the shipped page for /dash, the collector for /dash/api/* and /dash/health
+                self._dash()
+                return
             if not getattr(svc, "web_ui", True) and (path in ("", "/web") or path.startswith(("/web/", "/fonts/"))):
                 # "web_ui": false (an API-only server, #1089): no page and none of its files, as any unknown path; the
                 # API, /health and the page's data routes (each behind the API key when one is set) as before
@@ -7085,11 +7448,17 @@ def make_handler(svc: Service):
                 self.wfile.write(body)
                 return
             if path == "/metrics":
+                if not getattr(svc, "metrics_enabled", True):
+                    self._json(404, {"error": {"message": "not found"}})
+                    return
                 if self._authorized():
                     # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
                     self._json(200, svc.metrics(all_requests="requests=all" in self.path))
                 return
             if path == "/metrics/prometheus":
+                if not getattr(svc, "metrics_enabled", True):
+                    self._json(404, {"error": {"message": "not found"}})
+                    return
                 if self._authorized():
                     body = svc.prometheus().encode()
                     self.send_response(200)
@@ -7403,6 +7772,7 @@ def make_handler(svc: Service):
                         text_limit=text_file_limit(svc.engine.max_context),
                         **({"text_only": svc.text_only()} if svc.text_only() else {}))   # (GLM-5.3's words)
                 if path == "/v1/chat/completions":
+                    _canonicalize_chat_request(req)
                     self._openai(req)
                 elif path == "/v1/responses":
                     self._responses(req)
@@ -7717,9 +8087,13 @@ def make_handler(svc: Service):
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             req["_usage"] = "web" if req["_api"] == "web" else self._usage_who()      # (Token usage: web vs a client)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
+            prompt_only = prompt_only_request(req)             # (max_tokens: 0 alone keeps its "until context" meaning)
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
-            max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
+            max_req = max_new = 1 if prompt_only else \
+                int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
+            if prompt_only:
+                use_mcp = False                                # (one engine call: no tool rounds in a prompt-only turn)
             own = {t.get("name") for t in tools or []}
             if use_mcp:
                 if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
@@ -7737,6 +8111,7 @@ def make_handler(svc: Service):
             req = {**req, "_think_resume": kw.get("_think_resume")}
             req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)
             req = {**req, "_think_after": kw.get("_think_after")}      # (Inkling 2: what may follow a closed thinking)
+            req = {**req, "_prefill_only": prompt_only}    # (Service.run: one GEN prefill=1, no token)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
@@ -7744,6 +8119,16 @@ def make_handler(svc: Service):
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
+            if prompt_only:
+                # One JSON object, whatever `stream` says: the status (200 or 501) has to be known before the headers
+                # go out, and a prompt-only answer is one object - a role chunk and an end with no content.
+                try:
+                    out = openai_collect(with_partial(chunks, openai_texts),
+                                         logprobs=logprobs_asked(req) is not None)
+                except PrefillOnlyUnsupported:
+                    self._json(PREFILL_UNSUPPORTED_STATUS, {"error": {"message": PREFILL_UNSUPPORTED}})
+                    return
+                return self._json(200, out)
             if not req.get("stream"):
                 return self._json(200, openai_collect(with_partial(chunks, openai_texts),
                                                       logprobs=logprobs_asked(req) is not None))
@@ -7828,8 +8213,9 @@ def make_handler(svc: Service):
             req["_api"] = "anthropic"
             req["_usage"] = self._usage_who()
             svc.check_request(req)                             # a bad sampling field: a 400, now
+            prompt_only = prompt_only_request(req)             # (max_tokens: 0 alone keeps its "until context" meaning)
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
-            max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
+            max_new = 1 if prompt_only else int(req.get("max_tokens") or 0)   # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"], "_starts": kw.get("_starts")}
@@ -7837,10 +8223,20 @@ def make_handler(svc: Service):
             req = {**req, "_think_resume": kw.get("_think_resume")}
             req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)
             req = {**req, "_think_after": kw.get("_think_after")}      # (Inkling 2: what may follow a closed thinking)
+            req = {**req, "_prefill_only": prompt_only}    # (Service.run: one GEN prefill=1, no token)
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             watch_client(self, cancel)
             events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)
+            if prompt_only:
+                # One JSON object, whatever `stream` says, so a 501 (an engine without prefill=1) still has its status.
+                try:
+                    out = anthropic_collect(with_partial(events, anthropic_texts))
+                except PrefillOnlyUnsupported:
+                    self._json(PREFILL_UNSUPPORTED_STATUS, {"type": "error", "error": {
+                        "type": "api_error", "message": PREFILL_UNSUPPORTED}})
+                    return
+                return self._json(200, out)
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(with_partial(events, anthropic_texts)))
             self._sse()
@@ -7975,6 +8371,143 @@ def lan_addresses() -> list[str]:
         pass
     ok = lambda ip: ip and not ip.startswith(("127.", "169.254.", "0."))
     return ([first] if ok(first) else []) + sorted(ip for ip in ips if ok(ip) and ip != first)
+
+
+DASH_COLLECTOR = os.environ.get("MAYA_DASH_COLLECTOR", str(ROOT / "obs" / "collector.py"))
+_DASH_COLLECTOR = {"proc": None, "socket": None}
+
+
+def dash_socket_path(port) -> str:
+    """The collector's unix socket for a server on `port`: the dashboard has no TCP port of its own."""
+    return "/tmp/maya-dash-%d.sock" % int(port)
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """http.client over an AF_UNIX socket (the collector is this server's child, on this server's port)."""
+
+    def __init__(self, path, timeout=10):
+        super().__init__("localhost", timeout=timeout)
+        self.unix_path = path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self.unix_path)
+        except OSError:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def _remove_stale_dash_socket(path) -> bool:
+    """Remove a socket left by a collector that is gone; True when the path is free.
+
+    A live collector keeps its socket: the caller waits for it to end (a collector
+    whose server died sees --parent-pid gone within half a second) instead of
+    stealing the path from it.
+    """
+    if not os.path.exists(path):
+        return True
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(0.2)
+    try:
+        probe.connect(path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        return True
+    else:
+        return False
+    finally:
+        probe.close()
+
+
+def start_dash_collector(port: int, enabled: bool = True):
+    """Spawn obs/collector.py for this server's own port, on unix:/tmp/maya-dash-<port>.sock.
+
+    The collector is detached in its own process group (and watches --parent-pid), so it cannot outlive this server;
+    its log is obs/collector-<port>.log.  A missing collector or a failed start costs only the dashboard: one clear
+    warning, and the model server keeps serving (/dash then answers 503).  `enabled=False` ("metrics": false) is a
+    no-op: no child, no socket.
+    """
+    if not enabled:
+        return None
+    path = dash_socket_path(port)
+    log_path = os.environ.get("MAYA_DASH_LOG", str(ROOT / "obs" / ("collector-%d.log" % port)))
+    if not hasattr(socket, "AF_UNIX"):
+        print("[maya] WARNING: metrics dashboard needs unix sockets; this platform has none. The model server "
+              "continues, /dash answers 503", flush=True)
+        return None
+    if not os.path.isfile(DASH_COLLECTOR):
+        print(f"[maya] WARNING: metrics dashboard collector not found at {DASH_COLLECTOR}. The model server "
+              "continues, /dash answers 503", flush=True)
+        return None
+    if not _remove_stale_dash_socket(path):
+        # a collector of the server we replace is still ending (its --parent-pid is gone within 0.5 s)
+        end = time.monotonic() + 2.0
+        while time.monotonic() < end and not _remove_stale_dash_socket(path):
+            time.sleep(0.1)
+        if not _remove_stale_dash_socket(path):
+            print(f"[maya] WARNING: another metrics collector is still listening on {path}; using it. The model "
+                  "server continues", flush=True)
+            return None
+    try:
+        logf = open(log_path, "ab", buffering=0)
+    except OSError as exc:
+        print(f"[maya] WARNING: cannot open the dashboard log {log_path} ({exc}); its output goes to /dev/null",
+              flush=True)
+        logf = subprocess.DEVNULL
+    cmd = ["python3", DASH_COLLECTOR, "--port", str(port), "--listen-unix", path,
+           "--parent-pid", str(os.getpid()), "--log", log_path]
+    popen_kw = {"start_new_session": True} if os.name != "nt" else {
+        "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
+                                cwd=os.path.dirname(DASH_COLLECTOR) or None, close_fds=True, **popen_kw)
+    except OSError as exc:
+        print(f"[maya] WARNING: cannot start the metrics dashboard collector ({exc}). The model server continues, "
+              "/dash answers 503", flush=True)
+        if logf is not subprocess.DEVNULL:
+            logf.close()
+        return None
+    if logf is not subprocess.DEVNULL:
+        logf.close()                                    # (the child has its own descriptor)
+    end = time.monotonic() + 2.0
+    while time.monotonic() < end and proc.poll() is None and not os.path.exists(path):
+        time.sleep(0.05)
+    if proc.poll() is not None:
+        print(f"[maya] WARNING: the metrics dashboard collector exited at once (code {proc.returncode}); see "
+              f"{log_path}. The model server continues, /dash answers 503", flush=True)
+        return None
+    _DASH_COLLECTOR.update(proc=proc, socket=path)
+    track_spawned(proc)                                 # (also ended on any exit path, not only main's shutdown)
+    print(f"[maya] metrics dashboard: collector pid {proc.pid} on unix:{path} (log {log_path})", flush=True)
+    return proc
+
+
+def stop_dash_collector(grace: float = 30.0, enabled: bool = True) -> None:
+    """Main's shutdown: stop the collector (it does a final WAL checkpoint) and remove its socket.  With the feature
+    off there was none to stop."""
+    if not enabled:
+        return
+    proc, path = _DASH_COLLECTOR.get("proc"), _DASH_COLLECTOR.get("socket")
+    _DASH_COLLECTOR.update(proc=None, socket=None)
+    if proc is not None and proc.poll() is None:
+        import signal
+        with contextlib.suppress(OSError):
+            proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            print(f"[maya] dashboard collector did not stop in {grace:.0f} s: killing it", flush=True)
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=5)
+    if path:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
 
 
 def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
@@ -8627,6 +9160,10 @@ def main() -> int:
     svc.web_ui = web_ui_setting(cfg)                    # ("web_ui": false or MAYA_WEB_UI=0: the API only, #1089)
     if not svc.web_ui:
         print("[maya] web page: off (\"web_ui\": false - /, /web/ and /fonts/ answer 404; the API as before)", flush=True)
+    svc.metrics_enabled = metrics_setting(cfg)          # ("metrics": false or MAYA_METRICS=0: no /metrics, /dash or collector)
+    if not svc.metrics_enabled:
+        print("[maya] metrics: off (\"metrics\": false - /metrics, /dash and the collector are off; the API as before)",
+              flush=True)
     svc.loop_guard = loop_guard_setting(cfg)            # (MAYA_LOOP_GUARD=0 or "loop_guard": false: off)
     if not svc.loop_guard:
         print("[maya] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
@@ -8692,6 +9229,8 @@ def main() -> int:
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
     httpd = serve(svc, host=a.host, port=a.port)
+    # the metrics dashboard lives on THIS port (proxy at /dash -> unix socket): the collector is this server's child
+    start_dash_collector(httpd.server_address[1], enabled=svc.metrics_enabled)
     svc.start_idle_unload()
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
     print(f"ready: http://{here}:{a.port}/v1  (OpenAI: /v1/chat/completions, /v1/responses, Anthropic: /v1/messages, "
@@ -8732,6 +9271,8 @@ def main() -> int:
     except KeyboardInterrupt:
         request_stop(stop, "Ctrl+C")
     try:
+        # first, while /metrics still answers: the collector's sampler ends at once (no 30 s fetch to wait out)
+        stop_dash_collector(enabled=svc.metrics_enabled)
         httpd.shutdown()
         # a request in progress is wrapped up, not dropped: its thinking is closed and it answers, for up to
         # MAYA_ENGINE_WRAP_S seconds (40), so the client still gets an answer and the turn ends; past that it is cut.
@@ -8761,6 +9302,8 @@ def main() -> int:
     except KeyboardInterrupt:                          # a second Ctrl+C: at once
         print("[maya] stopped at once: the engine ends as its input closes", flush=True)
         return 130
+    finally:
+        stop_dash_collector(enabled=svc.metrics_enabled)
     return 0
 
 

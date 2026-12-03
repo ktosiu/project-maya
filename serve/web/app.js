@@ -18,15 +18,25 @@ import {ModelsPage} from "./models.js";
 applyTheme();
 applyScheme();
 
+// the Metrics view: the shipped dashboard (serve/web/metrics.html, served at /dash) in the app's shell, so the sidebar
+// stays; #metrics is its address, and a direct link to it opens this view
+function MetricsPage() {
+  return html`<main class="mon mon--metrics">
+    <iframe class="metrics-frame" src="/dash" title="Metrics" loading="eager"></iframe>
+  </main>`;
+}
+
 function App() {
   useStore();
   const phone = isPhone();
   useEffect(() => {
-    // the address follows the view: #monitor, #models, #settings (an old #about opens Settings' About)
-    const want = S.view === "monitor" ? "#monitor" : S.view === "models" ? "#models" : S.settings ? "#settings" : "";
+    // the address follows the view: #monitor, #models, #metrics, #settings (an old #about opens Settings' About)
+    const want = S.view === "monitor" ? "#monitor" : S.view === "models" ? "#models"
+      : S.view === "metrics" ? "#metrics" : S.settings ? "#settings" : "";
     if (location.hash !== want) history.replaceState(null, "", want || location.pathname + location.search);
   });
-  const page = S.view === "monitor" ? html`<${MonitorPage}/>` : S.view === "models" ? html`<${ModelsPage}/>` : html`<${ChatPage}/>`;
+  const page = S.view === "monitor" ? html`<${MonitorPage}/>` : S.view === "models" ? html`<${ModelsPage}/>`
+    : S.view === "metrics" ? html`<${MetricsPage}/>` : html`<${ChatPage}/>`;
   return html`<div class=${`shell${S.sideOpen && !phone ? "" : " shell--closed"}`}>
     ${phone ? html`<${PhonePush} page=${page}/>` : S.sideOpen ? html`<${Sidebar}/>` : null}
     ${phone ? null : page}
@@ -96,12 +106,12 @@ document.addEventListener("keydown", (e) => {
 let wasPhone = isPhone();
 addEventListener("resize", () => { if (isPhone() !== wasPhone) { wasPhone = isPhone(); S.drawer = false; S.savedSheet = false; emit(); } });
 
-// the address: #monitor, #models, #settings, #about
+// the address: #monitor, #models, #metrics, #settings, #about
 function route() {
   const h = location.hash.slice(1);
-  if (h === "monitor" || h === "models") showView(h);
-  else if (h === "settings" || h === "about") { S.view = S.view === "monitor" || S.view === "models" ? S.view : "chat"; openSettings(h === "about" ? "about" : "general"); }
-  else if (!h && (S.view === "monitor" || S.view === "models")) showView("chat");
+  if (h === "monitor" || h === "models" || h === "metrics") showView(h);
+  else if (h === "settings" || h === "about") { S.view = S.view === "monitor" || S.view === "models" || S.view === "metrics" ? S.view : "chat"; openSettings(h === "about" ? "about" : "general"); }
+  else if (!h && (S.view === "monitor" || S.view === "models" || S.view === "metrics")) showView("chat");
 }
 addEventListener("hashchange", route);
 

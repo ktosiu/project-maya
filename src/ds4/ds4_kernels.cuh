@@ -83,7 +83,7 @@ void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, 
                   float* comb, cudaStream_t s);
 /// x[t][e] = sum_s mix[t][s] h[t][s][e], then x = rmsnorm(x) * w (w null: no norm).
 void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
-                 cudaStream_t s);
+                 cudaStream_t s, int8_t* q = nullptr, float* qd = nullptr);
 /// out[t][k][e] = post[t][k] y[t][e] + sum_j comb[t][j][k] res[t][j][e]  (out must not alias res).
 void hc_post(const float* y, const float* res, const float* post, const float* comb, int dim, int hc, int T,
              float* out, cudaStream_t s);
@@ -385,13 +385,14 @@ void combine(const float* ed, const float* cpu, const float* sh, const Combine& 
 /// The mailboxes of a small window (decode, a draft's verification, the drafter's block): host-mapped memory, a ring of
 /// kRing.  The device publishes a layer's routing and its FFN inputs for the window's T tokens (seq written last, after
 /// a system fence); the host answers with the CPU lane's weighted part of each token that took a CPU-lane expert.
-constexpr int kRing = 64;
+constexpr int kRing = 256;
 constexpr int kMaxDim = 8192;
 constexpr int kAhead1 = 16, kAhead = kAhead1 + kPicks;   // a token's guesses for the next layer, then the one after
 struct Req {
     unsigned seq;
     int T;
     int na[2];   // lookahead: ahead[t][0 .. na[0]) the next layer's likely picks, ahead[t][kAhead1 ..) +na[1] the one after's
+    int tok[kWin];   // token id of each row (draft-guided prefetch; -1 unknown)
     int ids[kWin][kPicks];
     float w[kWin][kPicks];
     int ahead[kWin][kAhead];
@@ -415,7 +416,7 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl = nullptr,
                    unsigned vl = 0, int na0 = 0, int na1 = 0, Resp* resp = nullptr, int* cpu_any = nullptr,
-                   const unsigned* host_done = nullptr, unsigned* count = nullptr);
+                   const unsigned* host_done = nullptr, unsigned* count = nullptr, const int* tok = nullptr);
 /// Lookahead: the m picks a later layer will likely make (its gate's logits on this layer's FFN input, the routing's
 /// score + bias, the m best of n) into req->ahead[t][off ..) for the T tokens - before route_publish, which publishes them.
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s);
@@ -531,6 +532,7 @@ struct Xfer {
     void* dst[4] = {nullptr, nullptr, nullptr, nullptr};
     size_t bytes[4] = {0, 0, 0, 0};
     int n = 0;
+    int trace = 0;
 };
 void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s);
 // Windows (WDDM, CUDA and HIP alike) holds launches back until the host waits or queries the stream: the work queued on

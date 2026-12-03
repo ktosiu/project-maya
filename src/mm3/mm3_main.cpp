@@ -36,6 +36,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <random>
@@ -355,12 +356,46 @@ void serve_header(mm3::Model& m, bool spec_on, const std::string& kv_fmt) {
 struct Lookup {
     static constexpr int kMaxT = 16;   // (the decode window's tokens at most: kWin in mm3_model.cu / mm3_tp.cu)
     maya::spec::SuffixDrafter sfx;
-    maya::spec::DraftPolicy policy;   // (over the engine's life: the round times are this PC's)
-    std::vector<int32_t> buf;
-    long long windows = 0, offered = 0, accepted = 0, trusted = 0;   // the lookup's rounds (trusted: no draft), drafts
-    double draft_ms = 0.0;                                           // a draft's time (EMA)
-    int t_mtp = 1;                                                   // the last drafted window's tokens
-    Lookup(int min_match, size_t cap) : sfx(min_match, 64, cap), policy(kMaxT), buf((size_t) kMaxT) {}
+    maya::spec::SuffixDrafter xreq;    // cross-request output history (SuffixDecoding, arXiv:2411.04975)
+    maya::spec::DraftPolicy policy;    // (over the engine's life: the round times are this PC's)
+    std::vector<int32_t> buf, xbuf;
+    bool xreq_on = true;
+    int last_m = 0;
+    long long windows = 0, offered = 0, accepted = 0, trusted = 0, xreq_wins = 0;
+    double draft_ms = 0.0;
+    int t_mtp = 1;
+    Lookup(int min_match, size_t cap)
+        : sfx(min_match, 64, cap), xreq(min_match, 64, 65536), policy(kMaxT), buf((size_t) kMaxT), xbuf((size_t) kMaxT) {
+        const char* e = ::mm3::env("MM3_SUFFIX_XREQ");
+        xreq_on = e == nullptr || std::atoi(e) != 0;
+    }
+    void start(const std::vector<int32_t>& ctx) {
+        if (xreq_on && xreq.size() > 0) xreq.append_capped(-1);
+        sfx.reset();
+        sfx.append(ctx.data(), ctx.size());
+        last_m = 0;
+    }
+    void note_token(int32_t tok) {
+        sfx.append(tok);
+        if (xreq_on && tok >= 0) xreq.append_capped(tok);
+    }
+    int propose(int max_k) {
+        int k = sfx.propose(max_k, buf.data());
+        int m = sfx.last_match();
+        if (xreq_on && xreq.size() >= 4 && sfx.size() >= 3) {
+            const int kx = xreq.propose_from(sfx.data(), sfx.size(), max_k, xbuf.data());
+            const int mx = xreq.last_match();
+            if (kx > 0 && (k == 0 || mx > m)) {
+                std::copy(xbuf.begin(), xbuf.begin() + kx, buf.begin());
+                k = kx;
+                m = mx;
+                ++xreq_wins;
+            }
+        }
+        last_m = m;
+        return k;
+    }
+    int last_match() const { return last_m; }
 };
 
 int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, float conf_floor, float draft_cost,
@@ -566,10 +601,7 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         ds.min_p = r.min_p;
         ds.top_k = r.top_k > 0 ? std::min(r.top_k, 64) : 64;
         Lookup* L = sampled ? nullptr : lookup_for(r);   // (the prompt lookup: its history the state, then each token)
-        if (L != nullptr) {
-            L->sfx.reset();
-            L->sfx.append(state.data(), state.size());
-        }
+        if (L != nullptr) L->start(state);
         const long long lk_w0 = L ? L->windows : 0, lk_o0 = L ? L->offered : 0, lk_a0 = L ? L->accepted : 0,
                         lk_t0 = L ? L->trusted : 0;
         const int wrows = std::max(spec ? B + 1 : 1, L != nullptr ? Lookup::kMaxT : 1);   // (a window's logits rows)
@@ -587,7 +619,7 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         auto emit = [&](int t) -> bool {
             std::printf("T %d\n", t);
             ++produced;
-            if (L != nullptr) L->sfx.append(t);
+            if (L != nullptr) L->note_token(t);
             if (in_think && t == r.think_end) in_think = false;
             if (produced % 8 == 0) stat_line();
             std::fflush(stdout);
@@ -616,8 +648,8 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
             int klk = 0, match = 0;   // the lookup's proposal (Lookup, above)
             bool from_lk = false, trusted = false;
             if (L != nullptr && room > 0) {
-                klk = L->sfx.propose((int) std::min<long long>(room, Lookup::kMaxT - 1), L->buf.data());
-                match = L->sfx.last_match();
+                klk = L->propose((int) std::min<long long>(room, Lookup::kMaxT - 1));
+                match = L->last_match();
             }
             if (spec && klk > 0 && (r.trust < 0 ? trust_on : r.trust != 0) && L->draft_ms > 0.0 &&
                 L->policy.trust(L->t_mtp, klk, match)) {
@@ -1647,6 +1679,7 @@ int usage() {
     std::fprintf(stderr,
                  "usage: maya-mm3 --pack DIR --ids IDS|@FILE [--gen N] [--dump-logits FILE --last N] [--gpus LIST]\n"
                  "                [--max-context N] [--chunk N] [--staging N] [--resident-cap N] [--reserve-gb X]\n"
+                 "                [--powercap NW (fail-closed: every AMD card must be at or under it)]\n"
                  "                [--vision on|off] [--vision-gpu I] [--images FILE] [--layer-split auto|L,L,...]\n"
                  "                [--tp 1|2|4] [--cache-gb X] [--kv-cache F|K,V (bf16 int8 fp8 fp4; default int8)]\n"
                  "                [--kv-rot on|off] [--kv-streaming on|off] [--expert-profile FILE]\n"
@@ -1662,6 +1695,101 @@ int usage() {
 }
 
 }  // namespace
+
+
+static int parse_powercap_w(const char* s) {
+    if (s == nullptr || s[0] == '\0') return 0;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s || v <= 0) return -1;
+    if (*end == 'w' || *end == 'W') ++end;
+    if (*end != '\0') return -1;
+    return (int) v;
+}
+
+// ROCm 10.2 suspends an idle R9700 within seconds, and a suspended (or resuming) card returns EBUSY on
+// hwmon/power1_cap - an engine that starts after the launcher's wake could therefore FATAL on a card that was merely
+// asleep.  HIP's runtime init on a device forces a runtime-PM resume and waits for it; a card's ordinal is not its
+// /sys/class/drm name, so every visible device is woken.  Best effort: a host without one leaves the read to fail closed.
+static void powercap_wake_cards() {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return;
+    int cur = 0;
+    if (cudaGetDevice(&cur) != cudaSuccess) cur = 0;
+    for (int i = 0; i < n; ++i) {
+        if (cudaSetDevice(i) != cudaSuccess) continue;
+        cudaFree(nullptr);   // (the call that makes the device's runtime init complete, and its resume with it)
+    }
+    cudaSetDevice(cur);
+}
+
+// power1_cap, retried: a sleeping card's EBUSY clears once the device is awake, so each failed read wakes the cards
+// and waits 100 ms, up to 100 attempts (10 s); only then does the caller's fail-closed FATAL fire.
+static bool read_powercap_w(const std::filesystem::path& cap_path, unsigned long long& uw) {
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        if (attempt) {
+            powercap_wake_cards();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        std::ifstream cf(cap_path);
+        uw = 0;
+        if (cf >> uw && uw != 0) return true;
+    }
+    return false;
+}
+
+static bool verify_powercap_w(int max_w, std::string& err) {
+    if (max_w <= 0) return true;
+#if defined(__linux__)
+    namespace fs = std::filesystem;
+    const unsigned long long limit_uw = (unsigned long long) max_w * 1000000ULL;
+    int checked = 0;
+    unsigned long long max_seen = 0;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator("/sys/class/drm", ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("card", 0) != 0 || name.find('-') != std::string::npos) continue;
+        const fs::path dev = entry.path() / "device";
+        std::ifstream vf(dev / "vendor");
+        std::string vendor;
+        if (!vf || !(vf >> vendor)) continue;
+        for (char& c : vendor) c = (char) std::tolower((unsigned char) c);
+        if (vendor != "0x1002") continue;
+        fs::path cap_path;
+        for (const auto& hw : fs::directory_iterator(dev / "hwmon", ec)) {
+            const fs::path cp = hw.path() / "power1_cap";
+            if (fs::exists(cp, ec)) { cap_path = cp; break; }
+        }
+        if (cap_path.empty()) {
+            err = "FATAL: " + name + " has no readable hwmon power1_cap (mandatory --powercap " + std::to_string(max_w) + "W)";
+            return false;
+        }
+        unsigned long long uw = 0;
+        if (!read_powercap_w(cap_path, uw)) {
+            err = "FATAL: " + name + " failed reading " + cap_path.string();
+            return false;
+        }
+        if (uw > limit_uw) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "FATAL: %s power1_cap=%.1fW exceeds mandatory --powercap %dW — refusing to start",
+                          name.c_str(), (double) uw / 1e6, max_w);
+            err = buf;
+            return false;
+        }
+        ++checked;
+        if (uw > max_seen) max_seen = uw;
+    }
+    if (checked == 0) {
+        err = "FATAL: no AMD GPUs found under /sys/class/drm to verify mandatory --powercap " + std::to_string(max_w) + "W";
+        return false;
+    }
+    std::fprintf(stderr, "mm3: powercap check OK: %d AMD GPU(s) <= %dW (max %.1fW)\n", checked, max_w, (double) max_seen / 1e6);
+    return true;
+#else
+    err = "FATAL: --powercap verification is only supported on Linux";
+    return false;
+#endif
+}
 
 int main(int argc, char** argv) {
     // cuBLAS gives the same bits run after run only with its workspace pinned (its notes on reproducibility): before
@@ -1683,6 +1811,11 @@ int main(int argc, char** argv) {
     }
 #endif
     mm3::Options o;
+    int powercap_w = 0;
+    if (const char* epc = std::getenv("MAYA_POWERCAP_W"); epc != nullptr && epc[0] != '\0') {
+        powercap_w = parse_powercap_w(epc);
+        if (powercap_w <= 0) { std::fprintf(stderr, "mm3: invalid MAYA_POWERCAP_W=%s\n", epc); return 1; }
+    }
     std::string ids_arg, dump, profile_out, batch, eos_arg, images, enc_rgb, enc_size, enc_out, score_path, ref_out, learned;
     std::string calib_out, calib_dec;
     bool serve_mode = false;
@@ -1736,6 +1869,11 @@ int main(int argc, char** argv) {
         else if (a == "--staging") o.staging = std::atoi(val().c_str());
         else if (a == "--resident-cap") o.resident_cap = std::atoi(val().c_str());
         else if (a == "--reserve-gb") o.reserve_gb = std::atof(val().c_str());
+        else if (a == "--powercap") {
+            const std::string v = val();
+            powercap_w = parse_powercap_w(v.c_str());
+            if (powercap_w <= 0) { std::fprintf(stderr, "mm3: invalid --powercap %s (expected e.g. 210W)\n", v.c_str()); return 1; }
+        }
         else if (a == "--profile") o.profile = val();
         else if (a == "--profile-out") profile_out = val();
         else if (a == "--no-pin-pool") o.pin_pool = false;
@@ -1877,6 +2015,13 @@ int main(int argc, char** argv) {
         }
         std::fclose(fo);
         return 0;
+    }
+    if (powercap_w > 0) {
+        std::string pc_err;
+        if (!verify_powercap_w(powercap_w, pc_err)) {
+            std::fprintf(stderr, "mm3: %s\n", pc_err.c_str());
+            return 1;
+        }
     }
     if (o.pack.empty() || (ids_arg.empty() && batch.empty() && !serve_mode && score_path.empty() && calib_out.empty() &&
                            calib_dec.empty()))

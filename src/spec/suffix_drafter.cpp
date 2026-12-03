@@ -16,7 +16,7 @@ uint64_t mix(uint64_t x) {
 }  // namespace
 
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
-    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)) {
+    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)), cap_tokens_(capacity_tokens) {
     size_t cap = 1;
     while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 at the nominal capacity
     table_.assign(cap, Slot{});
@@ -53,12 +53,51 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;
         if (end < 2) continue;
+        if (hist_[end] < 0 || hist_[end - 1] < 0 || hist_[end - 2] < 0) continue;   // sentinel boundary
         Slot* s = find_slot(key_at(end), true);
         if (s == nullptr) continue;
         for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
         s->pos[0] = (uint32_t) end;
         if (s->n < WAYS) ++s->n;
     }
+}
+
+void SuffixDrafter::append_capped(const int32_t* tokens, size_t n) {
+    if (cap_tokens_ > 0 && hist_.size() + n > cap_tokens_) {
+        const size_t keep = std::min(hist_.size(), cap_tokens_ / 2);
+        std::vector<int32_t> tail(hist_.end() - (ptrdiff_t) keep, hist_.end());
+        reset();
+        append(tail.data(), tail.size());
+    }
+    append(tokens, n);
+}
+
+int SuffixDrafter::propose_from(const int32_t* ctx, size_t ctx_len, int max_k, int32_t* out) {
+    last_match_ = 0;
+    const size_t n = hist_.size();
+    if (n < 4 || ctx == nullptr || ctx_len < 3 || max_k <= 0) return 0;
+    const size_t cur = ctx_len - 1;
+    if (ctx[cur] < 0 || ctx[cur - 1] < 0 || ctx[cur - 2] < 0) return 0;
+    const uint64_t a = (uint32_t) ctx[cur - 2], b = (uint32_t) ctx[cur - 1], c = (uint32_t) ctx[cur];
+    const uint64_t key = mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;
+    const Slot* s = find_slot(key, false);
+    if (s == nullptr) return 0;
+    size_t best_end = 0;
+    int best_len = 0;
+    for (int w = 0; w < s->n; ++w) {
+        const size_t p = s->pos[w];
+        if (p + 1 >= n || hist_[p + 1] < 0) continue;
+        int len = 0;
+        while (len < max_match_ && len <= (int) p && len <= (int) cur &&
+               hist_[p - len] >= 0 && hist_[p - len] == ctx[cur - len])
+            ++len;
+        if (len > best_len) { best_len = len; best_end = p; }
+    }
+    if (best_len < min_match_) return 0;
+    last_match_ = best_len;
+    int k = 0;
+    for (size_t q = best_end + 1; q < n && k < max_k && hist_[q] >= 0; ++q) out[k++] = hist_[q];
+    return k;
 }
 
 int SuffixDrafter::propose(int max_k, int32_t* out) {

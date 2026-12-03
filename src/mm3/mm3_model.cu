@@ -405,6 +405,19 @@ struct Model::Impl {
     uint8_t* kv_host = nullptr;      // KV streaming: every layer's whole K / V cache (pinned, mapped)
     std::vector<uint32_t> prof;      // routings [layer][expert]: the loaded profile's plus this run's
     std::vector<uint32_t> cpu_seen;  // (MM3_MISS_STATS: the CPU lane's computations [layer][expert] this run)
+    // MM3_ASYNC_DECODE: the decode's routing served from the host through a mapped mailbox (mm3_kernels.cuh's
+    // plan_publish / MboxReq / MboxResp): a token's or a verify window's layer enqueues win_experts with a wait on a
+    // response the serve_mbox thread fills, so the host never synchronizes the stream between the layers
+    bool async_mbox_on = false;
+    k::MboxReq* mbox_reqs = nullptr;    // mapped, k::kMboxRing entries
+    k::MboxResp* mbox_resps = nullptr;  // mapped, k::kMboxRing entries
+    unsigned* mbox_done = nullptr;      // mapped, 32 unsigneds: the last request the host answered
+    std::atomic<int> mbox_layer[k::kMboxRing];   // the layer of each ring slot's request (-1: free)
+    unsigned mbox_seq = 0;              // the last request published (window_post's ++)
+    std::atomic<bool> mbox_quit{false};
+    std::thread mbox_thread;
+    std::mutex mbox_stat_mu;            // (prof / st counts: the thread and a host-free layer's window_post)
+    std::vector<float> mbox_x, mbox_y;  // (g.dim != kMboxDim: the lane's tight rows, the mailbox's padded ones)
     // the promotions' scores: an expert not in VRAM, each use (on the CPU lane, or from a slot) adds 1, decayed by
     // kDecay a forward; at kPromote it is copied into the slot whose expert scores least
     std::vector<float> use_score;
@@ -531,7 +544,125 @@ struct Model::Impl {
         }
     }
 
+    // ---- MM3_ASYNC_DECODE: the host side of the async routing mailbox.  A layer's window_post publishes a request
+    // (plan_publish) and enqueues win_experts with a wait on resp.seq; this thread answers it in order: the routing's
+    // profile counts, and the CPU lane's experts into the mapped resp the device waits on.  The device only waits when
+    // it has the layer's other experts to run, and never on the host's own stream bookkeeping.
+    void serve_mbox() {
+        unsigned next = 1;   // (window_post publishes mbox_seq = 1, 2, ...)
+        auto last = std::chrono::steady_clock::now();
+        while (!mbox_quit.load(std::memory_order_relaxed)) {
+            const int slot = (int) (next % (unsigned) k::kMboxRing);
+            k::MboxReq* rq = mbox_reqs + slot;
+            k::MboxResp* rp = mbox_resps + slot;
+            if (*(volatile unsigned*) &rq->seq != next) {   // (the GPU has not reached this layer yet)
+                const double idle =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count();
+                if (idle < 0.2)                // (200 ms after the last request: spin, the next layer is close)
+                    std::this_thread::yield();
+                else if (idle < 1.0)           // (then a short sleep: an idle model's decode in the ms range)
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                else                           // (a long silence: ~0% CPU)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            last = std::chrono::steady_clock::now();
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const int li = mbox_layer[slot].load(std::memory_order_acquire);
+            int T = std::min(rq->T, k::kMboxWin), K = std::min(rq->K, k::kMboxK);
+            if (T < 0) T = 0;
+            if (K < 0) K = 0;
+            if (li < 0 || li >= (int) L.size() || !L[(size_t) li].moe) {   // (never leave the device waiting)
+                for (int t = 0; t < T; ++t) rp->cpu[t] = 0;
+                std::atomic_thread_fence(std::memory_order_release);
+                *(volatile unsigned*) &rp->seq = next;
+                *(volatile unsigned*) mbox_done = next;
+                ++next;
+                continue;
+            }
+            Layer& l = L[(size_t) li];
+            {
+                std::lock_guard<std::mutex> lk(mbox_stat_mu);
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < K; ++i) {
+                        const int x = rq->top[t][i];
+                        if (x >= 0 && x < g.n_exp) ++prof[(size_t) li * g.n_exp + x];
+                    }
+                st.profiled += (long) T * K;
+            }
+            if (rq->has_miss == 0) {   // (plan_publish usually self-answered this on the GPU; else answer it here)
+                if (*(volatile unsigned*) &rp->seq != next) {
+                    for (int t = 0; t < T; ++t) rp->cpu[t] = 0;
+                    std::atomic_thread_fence(std::memory_order_release);
+                    *(volatile unsigned*) &rp->seq = next;
+                }
+                *(volatile unsigned*) mbox_done = next;
+                ++next;
+                continue;
+            }
+            // the CPU lane's experts (not in VRAM: exp_tab is 0 - static during the async decode, no staging)
+            const int dim = rq->dim > 0 && rq->dim <= (int) k::kMboxDim ? rq->dim : g.dim;
+            std::vector<int> cpu_of((size_t) g.n_exp, -1);
+            std::vector<CpuExpert> cpu;
+            std::vector<std::vector<std::pair<int, float>>> users;
+            std::vector<std::pair<int, int>> order;   // (expert, its user) token by token, slot by slot
+            for (int t = 0; t < T; ++t) {
+                rp->cpu[t] = 0;
+                for (int i = 0; i < K; ++i) {
+                    const int x = rq->top[t][i];
+                    if (x < 0 || x >= g.n_exp || l.res_slot[(size_t) x] >= 0) continue;
+                    if (cpu_of[(size_t) x] < 0) {
+                        cpu_of[(size_t) x] = (int) cpu.size();
+                        cpu.push_back(cpu_expert(l, x, 1.0f));
+                        users.emplace_back();
+                    }
+                    const int ci = cpu_of[(size_t) x];
+                    users[(size_t) ci].push_back({t, rq->w[t][i] * g.scale});
+                    order.push_back({ci, (int) users[(size_t) ci].size() - 1});
+                    rp->cpu[t] = 1;
+                }
+            }
+            if (!cpu.empty()) {   // (the lane's rows are tight [T][dim]; the mailbox's are [kMboxWin][kMboxDim])
+                float* x = &rq->x[0][0];
+                if (dim != (int) k::kMboxDim) {
+                    for (int t = 0; t < T; ++t)
+                        std::memcpy(mbox_x.data() + (size_t) t * dim, &rq->x[t][0], (size_t) dim * 4);
+                    x = mbox_x.data();
+                }
+                float* y = dim == (int) k::kMboxDim ? &rp->part[0][0] : mbox_y.data();
+                lane_run_multi(cpu, users, x, T, y, &order);
+                if (dim != (int) k::kMboxDim)
+                    for (int t = 0; t < T; ++t)
+                        std::memcpy(&rp->part[t][0], y + (size_t) t * dim, (size_t) dim * 4);
+                std::lock_guard<std::mutex> lk(mbox_stat_mu);
+                st.cpu_experts += (long) cpu.size();
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+            *(volatile unsigned*) &rp->seq = next;
+            *(volatile unsigned*) mbox_done = next;
+            ++next;
+        }
+    }
+
+    // wait until every request published so far has been answered (a prompt chunk, a profile save, a reset)
+    void mbox_drain() const {
+        if (!async_mbox_on) return;
+        const unsigned target = mbox_seq;
+        while (*(volatile unsigned*) mbox_done != target) {
+            if (mbox_quit.load(std::memory_order_relaxed)) return;
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);   // (the thread's prof / st writes before its release)
+    }
+
     ~Impl() {
+        if (mbox_thread.joinable()) {
+            mbox_quit.store(true, std::memory_order_release);
+            mbox_thread.join();
+        }
+        if (mbox_reqs) (void) cudaFreeHost(mbox_reqs);
+        if (mbox_resps) (void) cudaFreeHost(mbox_resps);
+        if (mbox_done) (void) cudaFreeHost(mbox_done);
         preport();
         graphs_clear();
         for (cudaEvent_t e : pf.ev) cudaEventDestroy(e);
@@ -1866,6 +1997,60 @@ struct Model::Impl {
             st.cpu_threads = lane->threads();
             calibrate_lane();
         }
+        // MM3_ASYNC_DECODE (default on): a token's / a verify window's routing through the host-mapped mailbox - the
+        // device plans (plan_publish) and enqueues the layer's experts while the serve_mbox thread answers, with no
+        // stream synchronize.  The CPU lane must exist (a miss is its), a MoE layer must be non-resident (else the
+        // host-free plan_dev path already needs no wait), and nothing that reads the host between layers may be on.
+        {
+            const char* av = ::mm3::env("MM3_ASYNC_DECODE");
+            const bool env_on = av == nullptr || std::atoi(av) != 0;
+            int nmoe = 0, nhf = 0;
+            for (const Layer& l : L)
+                if (l.moe) {
+                    ++nmoe;
+                    if (l.hf) ++nhf;
+                }
+            // (Impl::load is only reached without the tensor-parallel engine: its path returns earlier)
+            async_mbox_on = env_on && lane != nullptr && o.fast_decode && kWin <= k::kMboxWin &&
+                            g.dim <= k::kMboxDim && g.k_exp <= k::kMboxK && !o.verbose &&
+                            ::mm3::env("MM3_DUMP_HS") == nullptr && !maya::ablcap::on() && nhf < nmoe;
+            if (async_mbox_on) {
+                // every MoE layer's expert table: a resident expert's blob address, 0 for the CPU lane's (static
+                // during the async decode: no staging slot is taken mid-wave)
+                for (Layer& l : L) {
+                    if (!l.moe) continue;
+                    Dev& d = D[(size_t) l.dev];
+                    CK(cudaSetDevice(d.id));
+                    std::vector<unsigned long long> tab((size_t) g.n_exp, 0ull);
+                    for (int e = 0; e < g.n_exp && (int) l.res_slot.size() == g.n_exp; ++e)
+                        if (l.res_slot[(size_t) e] >= 0)
+                            tab[(size_t) e] =
+                                (unsigned long long) (l.res_base + (size_t) l.res_slot[(size_t) e] * l.blob);
+                    if (l.exp_tab == nullptr && !dalloc(d.id, l.exp_tab, tab.size(), err)) return false;
+                    CK(cudaMemcpy(l.exp_tab, tab.data(), tab.size() * sizeof(unsigned long long),
+                                  cudaMemcpyHostToDevice));
+                }
+                CK(cudaSetDevice(D[0].id));
+                CK(cudaHostAlloc((void**) &mbox_reqs, (size_t) k::kMboxRing * sizeof(k::MboxReq),
+                                 cudaHostAllocMapped | cudaHostAllocPortable));
+                CK(cudaHostAlloc((void**) &mbox_resps, (size_t) k::kMboxRing * sizeof(k::MboxResp),
+                                 cudaHostAllocMapped | cudaHostAllocPortable));
+                CK(cudaHostAlloc((void**) &mbox_done, 32 * sizeof(unsigned),
+                                 cudaHostAllocMapped | cudaHostAllocPortable));
+                std::memset(mbox_reqs, 0, (size_t) k::kMboxRing * sizeof(k::MboxReq));
+                std::memset(mbox_resps, 0, (size_t) k::kMboxRing * sizeof(k::MboxResp));
+                std::memset(mbox_done, 0, 32 * sizeof(unsigned));
+                for (int i = 0; i < k::kMboxRing; ++i) mbox_layer[i].store(-1, std::memory_order_relaxed);
+                mbox_x.assign((size_t) k::kMboxWin * k::kMboxDim, 0.0f);
+                mbox_y.assign(mbox_x.size(), 0.0f);
+                info.push_back("decode: async device-side routing mailbox ON (MM3_ASYNC_DECODE=1, kMboxRing=" +
+                               std::to_string(k::kMboxRing) + ")");
+                std::fprintf(stderr,
+                             "mm3: async device-side routing mailbox ON (MM3_ASYNC_DECODE=1, kMboxRing=%d, %d/%d MoE "
+                             "layers)\n",
+                             k::kMboxRing, nmoe - nhf, nmoe);
+            }
+        }
         {
             std::string kv = std::string("KV cache: K ") + k::kv_name(o.kv_k) + ", V " + k::kv_name(o.kv_v) +
                              (o.kv_rot && (o.kv_k || o.kv_v) ? " (rows rotated)" : "") + ", " +
@@ -1917,6 +2102,7 @@ struct Model::Impl {
         }
         for (size_t di = 0; di < D.size(); ++di)   // (the pipeline's stages: the GPUs holding layers)
             if (!D[di].layers.empty()) stage_dev.push_back((int) di);
+        if (async_mbox_on) mbox_thread = std::thread([this] { serve_mbox(); });
         st.load_s = now() - t0;
         return true;
     }
@@ -2094,7 +2280,7 @@ struct Model::Impl {
         }
         join(d);
         pmark(d, kPRoute);
-        if (!l.hf) {   // (the routing - and the CPU lane's rows - to the host)
+        if (!l.hf && !async_mbox_on) {   // (the routing - and the CPU lane's rows - to the host)
             CK(cudaMemcpyAsync(d.win_rb, d.top, (size_t) T * g.k_exp * 4, cudaMemcpyDeviceToHost, d.s));
             CK(cudaMemcpyAsync(d.win_rb + (size_t) kWin * 8 * 4, d.w, (size_t) T * g.k_exp * 4, cudaMemcpyDeviceToHost,
                                d.s));
@@ -2143,8 +2329,45 @@ struct Model::Impl {
                 err = "plan_dev (window)";
                 return false;
             }
-            st.profiled += (long) T * g.k_exp;
+            if (async_mbox_on) {   // (the serve_mbox thread counts the async layers' routings)
+                std::lock_guard<std::mutex> lk(mbox_stat_mu);
+                st.profiled += (long) T * g.k_exp;
+            } else {
+                st.profiled += (long) T * g.k_exp;
+            }
             if (!x3::win_experts(win_args(), d.s)) {
+                err = "win_experts";
+                return false;
+            }
+            ablate(d, d.out, T);
+            k::add(d.h, d.out, (size_t) T * g.dim, d.s);
+            pmark(d, kPExperts);
+            return true;
+        }
+        if (async_mbox_on) {   // (the host serves this layer's routing through the mapped mailbox: no stream wait)
+            const size_t li = (size_t) (&l - L.data());
+            const unsigned sq = ++mbox_seq;
+            // Ring-wrap backpressure: never overwrite a slot serve_mbox has not yet finished advancing past
+            while ((int) (sq - *(volatile unsigned*) mbox_done) >= k::kMboxRing)
+                std::this_thread::yield();
+            const int slot = (int) (sq % (unsigned) k::kMboxRing);
+            mbox_layer[slot].store((int) li, std::memory_order_release);
+            if (!k::plan_publish(d.top, d.w, d.xn, T, g.k_exp, g.dim, l.exp_tab, g.scale,
+                                 (unsigned long long*) d.win_plan_d, (float*) (d.win_plan_d + off_w), nullptr,
+                                 (unsigned long long*) (d.win_plan_d + off_gp), (int*) (d.win_plan_d + off_gs),
+                                 (int*) (d.win_plan_d + off_ge), (int*) (d.win_plan_d + off_ng), mbox_reqs + slot,
+                                 mbox_resps + slot, mbox_done, sq, d.s)) {
+                err = "plan_publish (window)";
+                return false;
+            }
+            x3::WinArgs a = win_args();
+            a.cpu_part = &mbox_resps[slot].part[0][0];
+            a.cpu_stride = (size_t) k::kMboxDim;
+            a.cpu_flag = mbox_resps[slot].cpu;
+            a.wait_ptr = &mbox_resps[slot].seq;
+            a.wait_val = sq;
+            if (!x3::win_experts(a, d.s)) {
+                *(volatile unsigned*) &mbox_resps[slot].seq = sq;   // (never leave the device waiting)
                 err = "win_experts";
                 return false;
             }
@@ -2296,6 +2519,7 @@ struct Model::Impl {
     static constexpr int kMinSlots = 4;
     bool resize_slots(Dev& d, int n, std::string& err) {
         if (d.stg == nullptr || n <= 0 || n >= d.n_slots) return false;
+        mbox_drain();
         CK(cudaSetDevice(d.id));
         CK(cudaDeviceSynchronize());
         for (size_t i = 0; i < owned.size(); ++i)
@@ -2324,12 +2548,14 @@ struct Model::Impl {
 
     void* lend_slots(Dev& d, size_t need) {
         if (d.stg == nullptr || (size_t) d.n_slots * d.slot_bytes < need) return nullptr;
+        mbox_drain();
         cudaSetDevice(d.id);
         if (cudaStreamSynchronize(d.s) != cudaSuccess || (d.cs && cudaStreamSynchronize(d.cs) != cudaSuccess))
             return nullptr;
         return d.stg;
     }
     void drop_slots(Dev& d) {
+        mbox_drain();
         for (int s = 0; s < d.n_slots; ++s) {
             d.slot_owner[(size_t) s] = -1;
             d.slot_used[(size_t) s] = -1;
@@ -2726,7 +2952,8 @@ struct Model::Impl {
         Layer& l = L[(size_t) li];
         Dev& d = D[(size_t) l.dev];
         const int di = l.dev;
-        if (T == 1 && o.fast_decode && rseq.empty()) return layer_token(l, d, di, err);   // (rows: the window's)
+        if (T == 1 && o.fast_decode && rseq.empty() && !async_mbox_on)
+            return layer_token(l, d, di, err);   // (rows, and the async mailbox: the window's)
         if (T <= kWin && o.fast_decode) return layer_window(l, d, di, T, err);
         // h += x W: the BLAS's beta 1; with hipBLASLt (beta 0 products only) or --ablate the product into ao, then the
         // add - the same sum of the product and h (projected first: ablate)
@@ -3140,6 +3367,8 @@ struct Model::Impl {
     }
 
     bool chunk_(const int* ids, int T, int pos0, int want, float* logits, std::string& err) {
+        // (MM3_ASYNC_DECODE: no mailbox work may overlap the prompt path - its plans, its profile counts)
+        if (T > kWin || !o.fast_decode) mbox_drain();
         ++fwd;
         for (Dev& d : D) {
             CK(cudaSetDevice(d.id));
@@ -3291,6 +3520,20 @@ Model::~Model() {
 }
 bool Model::load(const Options& o_in, std::string& err) {
     Options o = o_in;
+    // (--tp 1: one GPU a group is not tensor parallelism - the tensor-parallel engine sums every layer's hidden state
+    //  through the host twice a layer, while the plain layer split keeps it on the GPUs and runs the native path (the
+    //  same as no --tp at all, with MM3_ASYNC_DECODE's device-side routing mailbox); MM3_FORCE_TP1=1 keeps the
+    //  tensor-parallel engine on one GPU for its comparison)
+    const char* ftp1 = ::mm3::env("MM3_FORCE_TP1");
+    const bool force_tp1 = ftp1 != nullptr && std::atoi(ftp1) != 0;
+    if (o.tp == 1 && !force_tp1) {
+        Options o2 = o;
+        o2.tp = 0;
+        const bool ok = load(o2, err);
+        p->info.insert(p->info.begin(), "NOTE: --tp 1: the layer split (one GPU a group is not tensor parallelism; "
+                                        "MM3_FORCE_TP1=1: the tensor-parallel path)");
+        return ok;
+    }
     if (o.gpus.empty()) {   // (no --gpus: the GPUs this engine runs on - compute capability 7.0 or newer; a display card
                             //  beside them, e.g. a Quadro P400, is left out with a NOTE)
         int n = 0;
@@ -3388,7 +3631,8 @@ bool Model::load(const Options& o_in, std::string& err) {
 #if defined(_WIN32)
     // Windows: the tensor-parallel path's host waits on the GPUs' counters depend on its launches being submitted as
     // they are enqueued, which the WDDM driver batches - the layer split there (MAYA_MM3_TP_WINDOWS=1: try it anyway)
-    if (o.tp > 0 && !(std::getenv("MAYA_MM3_TP_WINDOWS") && std::atoi(std::getenv("MAYA_MM3_TP_WINDOWS")) != 0)) {
+    if (o.tp > 0 && !force_tp1 &&
+        !(std::getenv("MAYA_MM3_TP_WINDOWS") && std::atoi(std::getenv("MAYA_MM3_TP_WINDOWS")) != 0)) {
         Options o2 = o;
         o2.tp = 0;
         const bool ok = p->load(o2, err);
@@ -3396,7 +3640,7 @@ bool Model::load(const Options& o_in, std::string& err) {
         return ok;
     }
 #endif
-    if (o.tp > 0) {
+    if (o.tp > 1 || (o.tp == 1 && force_tp1)) {
         tpe = new TpEngine;
         if (tpe->load(o, err)) return true;
         // (the tensor-parallel path does not fit this PC - its memory, its GPUs: the layer split instead, which sizes
@@ -3523,6 +3767,7 @@ bool Model::draft_sampled(int anchor, int pos, int n, const DraftSampling& ds, c
 
 bool Model::save_profile(const std::string& path, std::string& err) const {
     if (tpe) return tpe->save_profile(path, err);
+    p->mbox_drain();   // (the async mailbox's counts first)
     // (the host-free layers' routings were counted on their GPUs: added in)
     std::vector<uint32_t> all = p->prof, dc(all.size());
     for (const auto& d : p->D) {

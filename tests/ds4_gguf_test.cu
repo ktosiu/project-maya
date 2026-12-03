@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <thread>
 #include <cstdlib>
 #include <cstring>
@@ -3474,6 +3475,101 @@ void test_mx_lane(cudaStream_t s) {
     cudaFree(dx), cudaFree(dpw), cudaFree(dpp), cudaFree(dh), cudaFree(dout), cudaFree(E.dev);
 }
 
+// (DS4_HEAD_SHARD) the fused Q8 GEMV + blockwise top-k epilogue against mv's whole rows: a shard of n Q8_0 rows, one
+// activation, kk = 64 (the sampler's widest list) and kk = 1 (its greedy argmax).  Every block candidate's value must
+// be mv's value of that row bit for bit, and the block candidates merged the way the head's kernel merges them must be
+// the whole row's exact top-kk (descending, ties to the lower row).
+void test_head_shard_topk(cudaStream_t s) {
+    struct C {
+        float v;
+        int id;
+    };
+    const int k = 5120, n = 3003, v0 = 777;   // (six tiles: 512, 512, ..., 443 rows)
+    std::vector<uint8_t> w = q8_rand(n, k);
+    std::vector<float> x((size_t) k);
+    for (float& v : x) v = frand();
+    uint8_t* dw = dev(w);
+    float* dx = dev(x);
+    float* dy = dev(std::vector<float>((size_t) n, 0.0f));
+    x3::Mat m{};
+    m.fmt = gg::kFmtQ8_0;
+    m.raw = dw;
+    m.k = k;
+    m.n = n;
+    m.ld = (int) gg::q8_row_bytes(k);
+    x3::MvJob j{};
+    j.m = &m;
+    j.xf = dx;
+    j.y = dy;
+    j.ncol = 1;
+    j.xf_cs = (size_t) k;
+    j.y_cs = (size_t) n;
+    gg::mv(&j, 1, s);
+    CU(cudaStreamSynchronize(s));
+    const std::vector<float> y = host(dy, (size_t) n);
+    int8_t* dq = nullptr;
+    float* dqd = nullptr;
+    CU(cudaMalloc((void**) &dq, (size_t) k));
+    CU(cudaMalloc((void**) &dqd, (size_t) (k / 32) * 4));
+    gg::q8_round(dx, k, dq, dqd, s);
+    CU(cudaStreamSynchronize(s));
+    const int nt = (n + gg::kTopkTile - 1) / gg::kTopkTile;
+    float* dv = nullptr;
+    int* di = nullptr;
+    CU(cudaMalloc((void**) &dv, (size_t) nt * gg::kTopkCand * 4));
+    CU(cudaMalloc((void**) &di, (size_t) nt * gg::kTopkCand * 4));
+    for (int kk : {gg::kTopkCand, 1}) {
+        CU(cudaMemset(dv, 0, (size_t) nt * gg::kTopkCand * 4));
+        CU(cudaMemset(di, 0, (size_t) nt * gg::kTopkCand * 4));
+        if (!gg::mv_topk(m, dq, dqd, kk, v0, dv, di, s)) {
+            ++g_fail;
+            continue;
+        }
+        CU(cudaStreamSynchronize(s));
+        const std::vector<float> hv = host(dv, (size_t) nt * gg::kTopkCand);
+        const std::vector<int> hi = host(di, (size_t) nt * gg::kTopkCand);
+        std::vector<C> all;
+        for (int t = 0; t < nt; ++t)
+            for (int r = 0; r < kk; ++r) {
+                const int id = hi[(size_t) t * gg::kTopkCand + r];
+                if (id < v0 || id >= v0 + n) {
+                    std::printf("head-shard top-k kk=%d: candidate %d of tile %d is row %d\n", kk, r, t, id);
+                    ++g_fail;
+                    continue;
+                }
+                all.push_back({hv[(size_t) t * gg::kTopkCand + r], id});
+            }
+        // the head's merge: kk rounds of the largest (ties: the lower row), the taken one -inf
+        std::vector<C> merged;
+        for (int r = 0; r < kk; ++r) {
+            float bv = -std::numeric_limits<float>::infinity();
+            int bi = 0x7fffffff;
+            for (const C& c : all)
+                if (c.v > bv || (c.v == bv && c.id < bi)) bv = c.v, bi = c.id;
+            merged.push_back({bv, bi});
+            for (C& c : all)
+                if (c.id == bi) c.v = -std::numeric_limits<float>::infinity();
+        }
+        std::vector<C> want((size_t) n);
+        for (int r = 0; r < n; ++r) want[(size_t) r] = {y[(size_t) r], v0 + r};
+        std::partial_sort(want.begin(), want.begin() + kk, want.end(), [](const C& a, const C& b) {
+            return a.v > b.v || (a.v == b.v && a.id < b.id);
+        });
+        bool same = merged.size() == (size_t) kk;
+        for (int r = 0; same && r < kk; ++r) {
+            const float yv = y[(size_t) (merged[(size_t) r].id - v0)];
+            same = std::memcmp(&merged[(size_t) r].v, &yv, 4) == 0 && merged[(size_t) r].id == want[(size_t) r].id;
+            if (!same)
+                std::printf("head-shard top-k kk=%d: slot %d is (%d, %.9g), mv (%d, %.9g)\n", kk, r, merged[(size_t) r].id,
+                            merged[(size_t) r].v, want[(size_t) r].id, want[(size_t) r].v);
+        }
+        std::printf("  %-52s %s (%d rows, %d tiles)\n", kk == 1 ? "head-shard Q8 top-k, greedy" : "head-shard Q8 top-k, 64",
+                    same ? "ok  " : "FAIL", n, nt);
+        if (!same) ++g_fail;
+    }
+    cudaFree(dw), cudaFree(dx), cudaFree(dy), cudaFree(dq), cudaFree(dqd), cudaFree(dv), cudaFree(di);
+}
+
 int main(int argc, char** argv) {
     cudaStream_t s;
     CU(cudaStreamCreate(&s));
@@ -3567,6 +3663,12 @@ int main(int argc, char** argv) {
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--head-shard") == 0) {   // DS4_HEAD_SHARD's fused Q8 top-k alone
+        test_head_shard_topk(s);
+        if (gg::launch_errors() != 0) ++g_fail;
+        std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--kv") == 0) {   // the caches' packing alone
         test_kv_pack(s);
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
@@ -3596,6 +3698,7 @@ int main(int argc, char** argv) {
     test_kv_pack(s);
     test_router_rows(s);
     test_mv(s);
+    test_head_shard_topk(s);
     test_engram_q6k(s);
     test_engram_iq4nl(s);
     test_engram_q5k(s);

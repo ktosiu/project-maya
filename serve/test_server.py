@@ -2901,6 +2901,80 @@ class WebUiOff(unittest.TestCase):
         self.assertFalse(web_ui_setting({}, env={"MAYA_WEB_UI": "off"}))
 
 
+class MetricsOptional(unittest.TestCase):
+    """The metrics/telemetry feature is optional ("metrics": false or MAYA_METRICS=0; on by default): /metrics,
+    /metrics/prometheus and /dash answer 404, the hardware sampler does not start and the collector is not spawned,
+    while /health and the completions answer as before.  On, they answer as today."""
+
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.engine = MockEngine(self.tok, "</think>\n\nthe answer", max_context=CTX)
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc.metrics_enabled = False
+        self.httpd = serve(self.svc, port=0)
+        self.port = self.httpd.server_address[1]
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def call(self, method, path, body=None, key=None):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", None if body is None else json.dumps(body).encode(),
+            {"Content-Type": "application/json", **({"Authorization": "Bearer " + key} if key else {})},
+            method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def test_the_setting(self):
+        from serve.server import metrics_setting
+        self.assertTrue(metrics_setting({}, env={}))                            # (on by default)
+        self.assertTrue(metrics_setting({"metrics": True}, env={}))
+        self.assertFalse(metrics_setting({"metrics": False}, env={}))
+        for value in ("0", "off", "false", "no", "never"):
+            self.assertFalse(metrics_setting({}, env={"MAYA_METRICS": value}), value)
+        self.assertFalse(metrics_setting({"metrics": True}, env={"MAYA_METRICS": "off"}))   # (the environment wins)
+        self.assertTrue(metrics_setting({"metrics": False}, env={"MAYA_METRICS": "1"}))
+
+    def test_off_answers_404_and_starts_nothing(self):
+        self.assertIsNone(getattr(self.svc, "telemetry", None))                # (no hardware sampler)
+        for path in ("/metrics", "/metrics/prometheus", "/dash", "/dash/", "/dash/health", "/dash/api/series"):
+            code, out = self.call("GET", path)
+            self.assertEqual(code, 404, path)
+            self.assertIn("error", out)
+        self.assertEqual(self.call("GET", "/metrics")[1], {"error": {"message": "not found"}})
+        self.assertIn("metrics", self.call("GET", "/dash")[1]["error"]["message"].lower())
+
+    def test_health_status_and_a_completion_still_work(self):
+        self.assertEqual(self.call("GET", "/health")[0], 200)
+        self.assertEqual(self.call("GET", "/v1/status")[0], 200)
+        self.assertEqual(self.call("GET", "/v1/models")[0], 200)
+        code, out = self.call("POST", "/v1/chat/completions",
+                              {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(code, 200)
+        self.assertEqual(out["choices"][0]["message"]["content"], "the answer")
+
+    def test_on_serves_metrics(self):
+        svc = Service(MockEngine(self.tok, "the answer", max_context=CTX), self.tok,
+                      ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        try:
+            self.assertIsNotNone(svc.telemetry)
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
+                self.assertEqual(r.status, 200)
+                self.assertIn("engine", json.loads(r.read()))
+            with urllib.request.urlopen(base + "/metrics/prometheus", timeout=10) as r:
+                self.assertEqual(r.status, 200)
+                self.assertIn("llamacpp:", r.read().decode())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 class HeldEngine(MockEngine):
     """The first request holds the engine until `release` is set (heartbeats meanwhile); the others answer at once."""
     def __init__(self, *a, **k):

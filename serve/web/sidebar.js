@@ -1,4 +1,4 @@
-// serve/web/sidebar.js - the sidebar (new chat, search, Models, Monitor, Settings; the chats: pinned, in folders, then by day;
+// serve/web/sidebar.js - the sidebar (new chat, search, Models, Monitor, Metrics, Settings; the chats: pinned, in folders, then by day;
 // the model's status and what it saved against its API), a chat's ⋯ menu, and the search dialog.
 import {html, useEffect, useLayoutEffect, useMemo, useRef, useState} from "./preact.js";
 import {MOD, SUPPORT_URL, api, ctxfmt, dayGroup, fmt, isPhone, modelName, relTime, store} from "./lib.js";
@@ -313,6 +313,8 @@ export function Sidebar({drawer, open}) {
       onClick=${() => showView("models")}><${Icon} name="boxes"/><span>Models</span></button>
     <button type="button" class=${`nav-item${S.view === "monitor" ? " is-current" : ""}`} aria-current=${S.view === "monitor" ? "page" : undefined}
       onClick=${() => showView("monitor")}><${Icon} name="activity"/><span>Monitor</span></button>
+    <button type="button" class=${`nav-item${S.view === "metrics" ? " is-current" : ""}`} aria-current=${S.view === "metrics" ? "page" : undefined}
+      onClick=${() => showView("metrics")}><${Icon} name="chart"/><span>Metrics</span></button>
     <button type="button" class="nav-item" onClick=${() => openSettings(newer ? "about" : "general")}>
       <${Icon} name="settings"/><span>Settings</span>${newer ? html`<i class="nav-item__dot" title="A new version is available"></i>` : null}
       <${Kbd} k=${`${MOD} ,`}/></button>

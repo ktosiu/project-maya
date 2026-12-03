@@ -27,12 +27,22 @@ public:
     void append(const int32_t* tokens, size_t n);
     void append(int32_t token) { append(&token, 1); }
 
+    /// Append tokens, compacting the oldest half if history would exceed capacity (for cross-request rings).
+    void append_capped(const int32_t* tokens, size_t n);
+    void append_capped(int32_t token) { append_capped(&token, 1); }
+
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
     int propose(int max_k, int32_t* out);
+
+    /// Match the suffix of an external context `ctx[0..ctx_len)` against this drafter's history (e.g. prior requests).
+    /// Negative sentinel tokens (< 0) act as request boundaries and are never matched or proposed across.
+    int propose_from(const int32_t* ctx, size_t ctx_len, int max_k, int32_t* out);
 
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
     size_t size() const { return hist_.size(); }
+    const int32_t* data() const { return hist_.data(); }
+    size_t capacity() const { return cap_tokens_; }
 
 private:
     struct Slot {
@@ -47,6 +57,7 @@ private:
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;
     size_t mask_ = 0;
+    size_t cap_tokens_ = 0;
     int last_match_ = 0;
 };
 

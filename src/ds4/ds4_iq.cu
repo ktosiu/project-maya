@@ -132,6 +132,18 @@ __device__ __forceinline__ uint32_t ld2(const uint8_t* p) {   // 4 bytes from a 
     return (uint32_t) q[0] | ((uint32_t) q[1] << 16);
 }
 __device__ __forceinline__ uint32_t ld4(const uint8_t* p) { return *(const uint32_t*) p; }
+__device__ __forceinline__ uint32_t ld_u32_al(const uint8_t* p) {
+    const uint32_t sh = 8u * (uint32_t) ((uintptr_t) p & 3u);
+    const uint32_t* a = (const uint32_t*) ((uintptr_t) p & ~(uintptr_t) 3);
+    return sh ? __funnelshift_r(a[0], a[1], sh) : a[0];
+}
+__device__ __forceinline__ void ld_u64_al(const uint8_t* p, uint32_t& w0, uint32_t& w1) {
+    const uint32_t sh = 8u * (uint32_t) ((uintptr_t) p & 3u);
+    const uint32_t* a = (const uint32_t*) ((uintptr_t) p & ~(uintptr_t) 3);
+    const uint32_t l0 = a[0], l1 = a[1];
+    w0 = sh ? __funnelshift_r(l0, l1, sh) : l0;
+    w1 = sh ? __funnelshift_r(l1, a[2], sh) : l1;
+}
 __device__ __forceinline__ float h2f(const uint8_t* p) { return __half2float(__ushort_as_half(*(const uint16_t*) p)); }
 // 7 sign bits (bits 0..6 of v) -> the 8 signs, bit 7 their parity (ggml's ksigns_iq2xs)
 __device__ __forceinline__ uint32_t ksigns8(uint32_t v) {
@@ -285,7 +297,7 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
         s.d = h2f(b) * 0.125f;
     } else if constexpr (T == kIQ2_S) {
         const uint8_t* qs = b + 2;
-        const uint32_t i4 = ld2(qs + 4 * ib), sg4 = ld2(qs + 32 + 4 * ib), h = b[66 + ib], sc = b[74 + ib];
+        const uint32_t i4 = ld_u32_al(qs + 4 * ib), sg4 = ld_u32_al(qs + 32 + 4 * ib), h = b[66 + ib], sc = b[74 + ib];
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const uint2 g = ((const uint2*) tab)[((i4 >> (8 * l)) & 255u) | ((h << (8 - 2 * l)) & 0x300u)];
@@ -298,7 +310,16 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
         s.d = h2f(b) * 0.125f;
     } else if constexpr (T == kIQ3_XXS) {
         const uint8_t* qs = b + 2;
-        const uint32_t w0 = ld2(qs + 8 * ib), w1 = ld2(qs + 8 * ib + 4), aux = ld2(qs + 64 + 4 * ib);
+        const uint8_t* p0 = qs + 8 * ib;
+        const uint32_t sh0 = 8u * (uint32_t) ((uintptr_t) p0 & 3u);
+        const uint32_t* a0 = (const uint32_t*) ((uintptr_t) p0 & ~(uintptr_t) 3);
+        const uint32_t lw0 = a0[0], lw1 = a0[1];
+        const uint32_t w0 = sh0 ? __funnelshift_r(lw0, lw1, sh0) : lw0;
+        const uint32_t w1 = sh0 ? __funnelshift_r(lw1, a0[2], sh0) : lw1;
+        const uint8_t* pa = qs + 64 + 4 * ib;
+        const uint32_t sha = 8u * (uint32_t) ((uintptr_t) pa & 3u);
+        const uint32_t* aa = (const uint32_t*) ((uintptr_t) pa & ~(uintptr_t) 3);
+        const uint32_t aux = sha ? __funnelshift_r(aa[0], aa[1], sha) : aa[0];
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const uint32_t w = l < 2 ? w0 : w1, sh = 16 * (l & 1);
@@ -310,7 +331,9 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
         s.d = h2f(b) * 0.25f;
     } else if constexpr (T == kIQ3_S) {
         const uint8_t* qs = b + 2;
-        const uint32_t w0 = ld2(qs + 8 * ib), w1 = ld2(qs + 8 * ib + 4), h = b[66 + ib], s4 = ld2(b + 74 + 4 * ib);
+        uint32_t w0, w1;
+        ld_u64_al(qs + 8 * ib, w0, w1);
+        const uint32_t h = b[66 + ib], s4 = ld_u32_al(b + 74 + 4 * ib);
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const uint32_t w = l < 2 ? w0 : w1, sh = 16 * (l & 1);
@@ -453,7 +476,49 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
         s.d = h2f(b + 108);
     }
 }
+// #5: Remove asm volatile scheduling fences for MIN==0 types (IQ3_XXS/IQ2_S/IQ3_S/IQ2_XXS/IQ4_XS/IQ1_*/Q6_K/Q8_0/Q3_K)
+// on gfx12 while keeping the strict barrier ONLY for MIN==1 K-quants (Q4_K/Q5_K/Q2_K, e.g. wq_a) so NE=1 and NE=4..16
+// stay 100% bit-identical across all dense & expert matrices.
 __device__ __forceinline__ float fadd_no_fma(float a, float b) {
+#if DS4_IQ_STRICT_FP && (defined(__gfx906__) || defined(DS4_IQ_FOP_BAR))
+#pragma clang fp contract(off)
+    float r = a + b;
+    asm volatile("" : "+v"(r));
+    return r;
+#elif DS4_IQ_STRICT_FP
+#pragma clang fp contract(off)
+    return a + b;
+#else
+    return __fadd_rn(a, b);
+#endif
+}
+__device__ __forceinline__ float fsub_no_fma(float a, float b) {
+#if DS4_IQ_STRICT_FP && (defined(__gfx906__) || defined(DS4_IQ_FOP_BAR))
+#pragma clang fp contract(off)
+    float r = a - b;
+    asm volatile("" : "+v"(r));
+    return r;
+#elif DS4_IQ_STRICT_FP
+#pragma clang fp contract(off)
+    return a - b;
+#else
+    return __fsub_rn(a, b);
+#endif
+}
+__device__ __forceinline__ float fmul_no_fma(float a, float b) {
+#if DS4_IQ_STRICT_FP && (defined(__gfx906__) || defined(DS4_IQ_FOP_BAR))
+#pragma clang fp contract(off)
+    float r = a * b;
+    asm volatile("" : "+v"(r));
+    return r;
+#elif DS4_IQ_STRICT_FP
+#pragma clang fp contract(off)
+    return a * b;
+#else
+    return __fmul_rn(a, b);
+#endif
+}
+__device__ __forceinline__ float fadd_strict(float a, float b) {
 #if DS4_IQ_STRICT_FP
 #pragma clang fp contract(off)
     float r = a + b;
@@ -463,7 +528,7 @@ __device__ __forceinline__ float fadd_no_fma(float a, float b) {
     return __fadd_rn(a, b);
 #endif
 }
-__device__ __forceinline__ float fsub_no_fma(float a, float b) {
+__device__ __forceinline__ float fsub_strict(float a, float b) {
 #if DS4_IQ_STRICT_FP
 #pragma clang fp contract(off)
     float r = a - b;
@@ -473,7 +538,7 @@ __device__ __forceinline__ float fsub_no_fma(float a, float b) {
     return __fsub_rn(a, b);
 #endif
 }
-__device__ __forceinline__ float fmul_no_fma(float a, float b) {
+__device__ __forceinline__ float fmul_strict(float a, float b) {
 #if DS4_IQ_STRICT_FP
 #pragma clang fp contract(off)
     float r = a * b;
@@ -484,12 +549,15 @@ __device__ __forceinline__ float fmul_no_fma(float a, float b) {
 #endif
 }
 __device__ __forceinline__ float fma_no_contract(float a, float b, float c) {
-#if DS4_IQ_STRICT_FP
+#if DS4_IQ_STRICT_FP && defined(DS4_IQ_FMA_BAR)
 #pragma clang fp contract(off)
     asm volatile("" : "+v"(a), "+v"(b), "+v"(c));
     float r = __builtin_fmaf(a, b, c);
     asm volatile("" : "+v"(r));
     return r;
+#elif DS4_IQ_STRICT_FP
+#pragma clang fp contract(off)
+    return __builtin_fmaf(a, b, c);
 #else
     return fmaf(a, b, c);
 #endif
@@ -563,7 +631,8 @@ __device__ __forceinline__ float sub_dot(const Sub& s, const int4& xa, const int
         if constexpr (MF < 3) return min_bar(min_bar(d * X) - W);
         else return min_bar(fmaf(d, X, min_bar(-W)));
     }
-    float v = fmul_no_fma(s.d, (float) (s.s0 * lo + s.s1 * hi));
+    float v = Ty<T>::MIN ? fmul_strict(s.d, (float) (s.s0 * lo + s.s1 * hi))
+                         : fmul_no_fma(s.d, (float) (s.s0 * lo + s.s1 * hi));
     if constexpr (Ty<T>::MIN) {
         int sl = __dp4a(0x01010101, xa.x, 0);
         sl = __dp4a(0x01010101, xa.y, sl);
@@ -573,7 +642,7 @@ __device__ __forceinline__ float sub_dot(const Sub& s, const int4& xa, const int
         sh = __dp4a(0x01010101, xb.y, sh);
         sh = __dp4a(0x01010101, xb.z, sh);
         sh = __dp4a(0x01010101, xb.w, sh);
-        v = fsub_no_fma(v, fadd_no_fma(fmul_no_fma(s.m0, (float) sl), fmul_no_fma(s.m1, (float) sh)));
+        v = fsub_strict(v, fadd_strict(fmul_strict(s.m0, (float) sl), fmul_strict(s.m1, (float) sh)));
     }
     return v;
 }
@@ -899,20 +968,42 @@ struct Ahead {
 // summed in the same order: every output keeps its bits, whatever the grid.  The smaller codebooks keep the full grid (a
 // block there loads little, and one of an empty group leaves at once).  CUDA's maya-ds4 only: HIP and maya-mm3's build
 // of this file (MAYA_DS4_IQ_ONLY) keep the full grids, and so do MiniMax's epilogues (EPI 1..3).
-#if defined(MAYA_USE_HIP) || defined(MAYA_DS4_IQ_ONLY)
+#if defined(MAYA_DS4_IQ_ONLY)
 #define DS4_IQ_PERSIST_BUILD 0
 #else
 #define DS4_IQ_PERSIST_BUILD 1
 #endif
 template <int T, int EPI>
-constexpr bool kPersist = DS4_IQ_PERSIST_BUILD && Ty<T>::TAB * 4 >= 8192 && EPI == 0;
+constexpr bool kPersist =
+#if defined(MAYA_USE_HIP)
+    DS4_IQ_PERSIST_BUILD && (Ty<T>::TAB * 4 >= 1024) && EPI == 0;
+#else
+    DS4_IQ_PERSIST_BUILD && Ty<T>::TAB * 4 >= 8192 && EPI == 0;
+#endif
+// #4: on gfx12 (RDNA 4), reading IQ2_S's 8 KiB codebook directly through L0/L1 global cache when !PS avoids 8 KiB LDS
+// occupancy pressure and per-CTA codebook copy (matching AMD_EXPERT_KERNELS.md). Opt-out via DS4_IQ2S_LDS.
+template <int T, bool PS>
+constexpr bool kDirectTab =
+#if defined(MAYA_USE_HIP) && (defined(__gfx1200__) || defined(__gfx1201__)) && !defined(DS4_IQ2S_LDS)
+    !PS && T == kIQ2_S;
+#else
+    false;
+#endif
 // IQ1_M in a persistent kernel: its codes from a table of kIq1mCodes entries (ds4_iq1_codes.hpp), built once a block
 template <int T, bool PS>
 constexpr bool kCodes = PS && T == kIQ1_M;
-template <int T, bool CT>   // (the words of shared memory the codebook takes)
-constexpr int kTabW = CT ? 2 * kIq1mCodes : Ty<T>::TAB > 0 ? Ty<T>::TAB : 1;
-template <int T, bool CT>
+template <int T, bool CT, bool DIR = false>   // (the words of shared memory the codebook takes)
+constexpr int kTabW = DIR ? 1 : CT ? 2 * kIq1mCodes : Ty<T>::TAB > 0 ? Ty<T>::TAB : 1;
+template <int T, bool CT, bool DIR = false>
+__device__ __forceinline__ const uint32_t* tab_ptr(const uint32_t* sm) {
+    if constexpr (DIR) {
+        if constexpr (T == kIQ2_S) return (const uint32_t*) iq2s_grid;
+    }
+    return sm;
+}
+template <int T, bool CT, bool DIR = false>
 __device__ __forceinline__ void load_tab_k(uint32_t* tab) {
+    if constexpr (DIR) return;
     if constexpr (CT) {   // (entry j: grid entry j mod 2048's codes, the delta's sign j >> 11)
         uint2* c = (uint2*) tab;
         for (int j = threadIdx.x; j < kIq1mCodes; j += blockDim.x) {
@@ -946,8 +1037,10 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
     constexpr int LPR = 32 / RW;
     constexpr bool TWO = kBoth<EPI>;
     constexpr bool CT = kCodes<T, PS>;
+    constexpr bool DIR = kDirectTab<T, PS>;
     static_assert(!PS || RP == 1, "a persistent item: one pass of rows");
-    __shared__ __align__(16) uint32_t tab[kTabW<T, CT>];
+    __shared__ __align__(16) uint32_t tab[kTabW<T, CT, DIR>];
+    const uint32_t* tp = tab_ptr<T, CT, DIR>(tab);
     __shared__ int es[NE], xr[NE];
     const int lane32 = threadIdx.x & 31, lane = lane32 % LPR;
     const size_t rb = row_bytes_t<T>(a.n_embd);
@@ -961,7 +1054,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
         int m0, m1;
         if (!group(a, grp, blob, m0, m1)) continue;   // (uniform; the full grid's block: its one item)
         if (!loaded) {   // (the codebook once a block; the barrier before the first use is the loop's below)
-            load_tab_k<T, CT>(tab);
+            load_tab_k<T, CT, DIR>(tab);
             loaded = true;
         }
         for (int mm = m0; mm < m1; mm += NE) {
@@ -994,8 +1087,8 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
                         if constexpr (TWO) nu.load(u, kb + LPR);
                     }
                     Sub sg, su;
-                    pg.get(g, kb, tab, sg);
-                    if constexpr (TWO) pu.get(u, kb, tab, su);
+                    pg.get(g, kb, tp, sg);
+                    if constexpr (TWO) pu.get(u, kb, tp, su);
 #pragma unroll
                     for (int i = 0; i < NE; ++i)
                         if (i < ne) {
@@ -1049,8 +1142,10 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
     pdl_trigger();
     constexpr int LPR = 32 / RW;
     constexpr bool CT = kCodes<T, PS>;
+    constexpr bool DIR = kDirectTab<T, PS>;
     static_assert(!PS || RP == 1, "a persistent item: one pass of rows");
-    __shared__ __align__(16) uint32_t tab[kTabW<T, CT>];
+    __shared__ __align__(16) uint32_t tab[kTabW<T, CT, DIR>];
+    const uint32_t* tp = tab_ptr<T, CT, DIR>(tab);
     __shared__ int es[NE];
     const int lane32 = threadIdx.x & 31, lane = lane32 % LPR;
     const size_t rb = row_bytes_t<T>(a.n_ff);
@@ -1064,7 +1159,7 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
         int m0, m1;
         if (!group(a, grp, blob, m0, m1)) continue;
         if (!loaded) {
-            load_tab_k<T, CT>(tab);
+            load_tab_k<T, CT, DIR>(tab);
             loaded = true;
         }
         for (int mm = m0; mm < m1; mm += NE) {
@@ -1085,7 +1180,7 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
                     Ahead<T, AH, CT> nd = pd;
                     if (kb + LPR < nsb) nd.load(d, kb + LPR);
                     Sub sd;
-                    pd.get(d, kb, tab, sd);
+                    pd.get(d, kb, tp, sd);
                     pd = nd;
 #pragma unroll
                     for (int i = 0; i < NE; ++i)
@@ -1790,8 +1885,7 @@ __global__ void __launch_bounds__(kThreads) light_q8_kernel(const float* __restr
     am = fmaxf(am, hip_xor2(am));
     am = fmaxf(am, hip_xor1(am));
 #else
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    am = fmaxf(am, maya_lane_xor<16>(am)); am = fmaxf(am, maya_lane_xor<8>(am)); am = fmaxf(am, maya_lane_xor<4>(am)); am = fmaxf(am, maya_lane_xor<2>(am)); am = fmaxf(am, maya_lane_xor<1>(am));
 #endif
     const float sc = am / 127.0f;   // (ds4_gguf.cu's q8_quant: the same operations)
     q[qr * k + at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
@@ -2001,12 +2095,15 @@ int persist_env() {   // -1: not set
     static const int v = [] {
         const char* e = std::getenv("MAYA_DS4_IQ_PERSIST");
         if (e == nullptr) e = std::getenv("DS4_IQ_PERSIST");
-        return e == nullptr ? -1 : (std::atoi(e) != 0 ? 1 : 0);
+        return e == nullptr ? -1 : std::atoi(e);
     }();
     return v;
 }
 // the current device's default: compute capability 8.0 and up
 bool persist_dev_default() {
+#if defined(MAYA_USE_HIP)
+    return false;   // HIP: opt-in via DS4_IQ_PERSIST=1 (all >=1KiB) or =2 (>=8KiB only) after 64-CU A/B
+#else
     static std::atomic<signed char> known[64];   // 0: not asked yet, 1: off, 2: on
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
@@ -2021,6 +2118,7 @@ bool persist_dev_default() {
         known[dev].store((signed char) v, std::memory_order_relaxed);
     }
     return v == 2;
+#endif
 }
 #endif
 // the token kernels' persistent form: their plain variant (RP 1, no early loads - DS4_IQ_RP=4 / DS4_IQ_AHEAD=1 keep
@@ -2028,6 +2126,10 @@ bool persist_dev_default() {
 template <int T>
 bool persist_plain() {
     if (!persist_on()) return false;   // (kPersist's types only)
+#if defined(MAYA_USE_HIP) && DS4_IQ_PERSIST_BUILD
+    // DS4_IQ_PERSIST=2: >=8 KiB codebooks only (IQ2_S, IQ1_S, IQ1_M); =1: also >=1 KiB (IQ3_XXS, IQ2_XXS, IQ3_S)
+    if (persist_env() == 2 && Ty<T>::TAB * 4 < 8192) return false;
+#endif
     if constexpr (T == kIQ1_S || T == kIQ1_M) {
         const Iq1Var& v = iq1_var();
         return v.rp != 4 && !(v.ah >= 0 ? v.ah != 0 : kAhead<T>);
@@ -2050,7 +2152,12 @@ unsigned persist_blocks(long long items) {
                 (void) cudaGetLastError();
                 sms = per = 0;
             }
-            v = sms > 0 && per > 0 ? sms * per : -1;
+            static const int mult = [] {
+                const char* e = std::getenv("DS4_IQ_PERSIST_MULT");
+                const int m = e ? std::atoi(e) : 1;
+                return m >= 1 && m <= 8 ? m : 1;
+            }();
+            v = sms > 0 && per > 0 ? sms * per * mult : -1;
             known[dev].store(v, std::memory_order_relaxed);
         }
     }
@@ -2092,7 +2199,11 @@ void launch_gu(const Args& a, dim3 grid, cudaStream_t s) {
     }
     // (PAIR: 2 rows a warp, RW 1's bits - a V100, Hy4's experts: IQ2_XXS -12..-20% at 1-4 entries an expert, IQ3_XXS
     //  -17% at one and 2-5% slower at more, its doubled sums' registers; other types: as before)
+#if defined(MAYA_USE_HIP)
+    if constexpr ((T == kIQ2_XXS || (T == kIQ3_XXS && NE <= 4) || (T == kIQ2_S && NE <= 4)) && EPI == 0 && kGuRW == 1) {
+#else
     if constexpr ((T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1)) && EPI == 0 && kGuRW == 1) {
+#endif
         if (gu_pair() && grid.x % 2 == 0 && a.n_embd / 32 >= 32) {
             pdl_launch(gate_up_kernel<T, NE, 1, false, 2, EPI, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
                        (int) grid.y);
@@ -2100,6 +2211,10 @@ void launch_gu(const Args& a, dim3 grid, cudaStream_t s) {
         }
     }
     pdl_launch(gate_up_kernel<T, NE, 1, false, kGuRW, EPI>, grid, kThreads, 0, s, a, (int) grid.y);
+}
+static bool sgn_dn_rw4() {
+    static const bool on = !(std::getenv("MAYA_IQ_DN_RW") && std::atoi(std::getenv("MAYA_IQ_DN_RW")) == 2);
+    return on;
 }
 template <int T, int NE>
 void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
@@ -2129,6 +2244,14 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
         if (rp) { pdl_launch(down_kernel<T, NE, 4, false>, g4, kThreads, 0, s, a, ng); return; }
         if (ah) { pdl_launch(down_kernel<T, NE, 1, true>, grid, kThreads, 0, s, a, ng); return; }
     }
+#if defined(MAYA_USE_HIP)
+    if constexpr ((T == kIQ3_XXS || T == kIQ2_S || T == kIQ3_S || T == kIQ2_XXS) && kDnRW == 2 && NE <= 8) {
+        if (sgn_dn_rw4() && grid.x % 2 == 0 && (a.n_ff / 32) % 8 == 0 && (a.n_ff / 32) % 16 != 0) {
+            pdl_launch(down_kernel<T, NE, 1, false, 4>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a, (int) grid.y);
+            return;
+        }
+    }
+#endif
     pdl_launch(down_kernel<T, NE>, grid, kThreads, 0, s, a, (int) grid.y);
 }
 // (a window of 5 or 6 tokens: the token kernels' own instances for up to 5 / 6 entries an expert, where it took the
@@ -2171,7 +2294,7 @@ static int tc_rows_mult() {   // (set_tc_kernel's RM for this device: DS4_IQ_TC_
     int k = known[dev].load(std::memory_order_relaxed);
     if (k == 0) {
         cudaDeviceProp prop{};
-        k = cudaGetDeviceProperties(&prop, dev) == cudaSuccess && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ? 4 : 1;
+        k = cudaGetDeviceProperties(&prop, dev) == cudaSuccess && (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 || std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) ? 4 : 1;
         known[dev].store(k, std::memory_order_relaxed);
     }
     return k;
@@ -2517,7 +2640,7 @@ bool mv_rows() {
     if (dev < 0 || dev >= 64) return false;
     if (known[dev] == 0) {
         cudaDeviceProp p;
-        known[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx1100", 7) == 0
+        known[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && (std::strncmp(p.gcnArchName, "gfx1100", 7) == 0 || std::strncmp(p.gcnArchName, "gfx12", 5) == 0)
                          ? 1
                          : -1;
     }

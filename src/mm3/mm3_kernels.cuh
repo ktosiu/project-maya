@@ -7,6 +7,7 @@
 // and V and [ctx][128] for the index keys, of one layer.
 #pragma once
 
+#include "mm3_mailbox.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -130,6 +131,14 @@ void route(const float* logits, const float* bias, int T, int E, int K, int* top
 bool plan_dev(const int* top, const float* w, int T, int K, const unsigned long long* tab, float scale,
               unsigned long long* plan_ptr, float* plan_w, unsigned* counts, unsigned long long* grp_ptr, int* grp_start,
               int* grp_ent, int* n_groups, cudaStream_t s);
+
+/// Async device-side routing plan + host-mapped mailbox publisher: computes the exact same plan_ptr/plan_w/groups as
+/// plan_dev (skipping tab[x]==0 CPU-lane experts), writes (top, w, and x if any miss) into `req` with system fence +
+/// `req->seq = seq`, and self-answers `resp` directly on the GPU when 0 misses occurred and (seq - *host_done) < kMboxRing/2.
+bool plan_publish(const int* top, const float* w, const float* x, int T, int K, int dim,
+                  const unsigned long long* tab, float scale, unsigned long long* plan_ptr, float* plan_w,
+                  unsigned* counts, unsigned long long* grp_ptr, int* grp_start, int* grp_ent, int* n_groups,
+                  MboxReq* req, MboxResp* resp, const unsigned* host_done, unsigned seq, cudaStream_t s);
 /// Windows + AMD submit queued GPU work only when the host waits: the stream's queued work started now, without a wait
 /// (cudaStreamQuery).  Elsewhere nothing.  MAYA_MM3_WIN_SUBMIT=0: off.
 void submit(cudaStream_t s);

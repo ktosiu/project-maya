@@ -31,10 +31,15 @@
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
 #include "ds4_iq.cuh"
 #include "ds4_model.hpp"
+#include "ds4_prefix_replay.hpp"
+#include "ds4_prefix_run.hpp"
+#include "ds4_kv_block.hpp"
+#include "ds4_dspark_ctx.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_watchdog.hpp"
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/env_alias.hpp"
+#include "maya/platform/env_switch.hpp"
 #include "maya/platform/idle_gate.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -90,6 +95,8 @@
 #endif
 #endif
 
+namespace maya { namespace ds4 { void xfer_trace_report(); } }
+
 namespace {
 
 double now_ms() {
@@ -129,7 +136,7 @@ std::vector<int> parse_ids(const std::string& s) {
 
 void usage() {
     std::fprintf(stderr,
-                 "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
+                 "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N] [--powercap NW]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none] [--dspark-conf F]\n"
                  "           [--suffix-draft N]\n"
@@ -279,6 +286,16 @@ void prof_line(const maya::ds4::Stats& s0, const maya::ds4::Stats& s) {
                      dv, sd, d[0], d[1], d[2], d[3], d[4], d[5], rows,
                      (long long) (s.prof_tokens - s0.prof_tokens));
     }
+    if (maya::platform::env_switch("DS4_XFER_TRACE")) maya::ds4::xfer_trace_report();
+}
+
+// DS4_PROF: one machine-readable line a finished request - its prompt's GPU time by stage, the same sums the human
+// "ds4 prompt GPU time" line prints (every device's summed, in ms, not per token), and the prompt's rows
+void profile_out(long long req, long long rows, const double stage_ms[4]) {
+    std::printf("PROFILE req=%lld rows=%lld prompt_ms=%.3f attn_ms=%.3f between_ms=%.3f experts_ms=%.3f "
+                "route_ms=%.3f\n",
+                req, rows, stage_ms[0] + stage_ms[1] + stage_ms[2] + stage_ms[3], stage_ms[0], stage_ms[1],
+                stage_ms[2], stage_ms[3]);
 }
 
 // The drafts between two stats: each draft position (1st, 2nd, ..) - how often it was verified with every draft
@@ -339,18 +356,49 @@ float dspark_cum_default() {
 // over it)
 struct Lookup {
     maya::spec::SuffixDrafter sfx;
+    maya::spec::SuffixDrafter xreq;   // cross-request output history (SuffixDecoding, arXiv:2411.04975)
     maya::spec::DraftPolicy policy;   // (over the engine's life: the round times are this PC's)
-    std::vector<int32_t> buf;
+    std::vector<int32_t> buf, xbuf;
+    bool xreq_on = true;
+    int last_m = 0;
     long long windows = 0, offered = 0, accepted = 0;   // the lookup's own rounds and drafts
-    long long trusted = 0;                               // ... of them verified alone (no draft made)
+    long long trusted = 0, xreq_wins = 0;                // trusted alone; proposals won by cross-request table
     double draft_ms = 0.0;                               // a draft()'s time (EMA)
     int t_mtp = 1;                                       // the last drafted window's tokens (trust's comparison)
     int trust_req = -1;                                  // the request's lookup_trust key (-1: MAYA_DS4_LOOKUP_TRUST)
-    Lookup(int min_match, int max_t, size_t cap) : sfx(min_match, 64, cap), policy(max_t), buf((size_t) max_t) {}
+    Lookup(int min_match, int max_t, size_t cap)
+        : sfx(min_match, 64, cap), xreq(min_match, 64, 65536), policy(max_t), buf((size_t) max_t), xbuf((size_t) max_t) {
+        const char* e = std::getenv("MAYA_DS4_SUFFIX_XREQ");
+        if (e == nullptr) e = std::getenv("DS4_SUFFIX_XREQ");
+        xreq_on = e == nullptr || std::atoi(e) != 0;
+    }
     void start(const std::vector<int32_t>& ctx) {   // a request's history: what the state has consumed
+        if (xreq_on && xreq.size() > 0) xreq.append_capped(-1);   // request boundary sentinel
         sfx.reset();
         sfx.append(ctx.data(), ctx.size());
+        last_m = 0;
     }
+    void note_token(int32_t tok) {
+        sfx.append(tok);
+        if (xreq_on && tok >= 0) xreq.append_capped(tok);
+    }
+    int propose(int max_k) {
+        int k = sfx.propose(max_k, buf.data());
+        int m = sfx.last_match();
+        if (xreq_on && xreq.size() >= 4 && sfx.size() >= 3) {
+            const int kx = xreq.propose_from(sfx.data(), sfx.size(), max_k, xbuf.data());
+            const int mx = xreq.last_match();
+            if (kx > 0 && (k == 0 || mx > m)) {
+                std::copy(xbuf.begin(), xbuf.begin() + kx, buf.begin());
+                k = kx;
+                m = mx;
+                ++xreq_wins;
+            }
+        }
+        last_m = m;
+        return k;
+    }
+    int last_match() const { return last_m; }
 };
 
 // DS4_ROUND_LOG=<file>: a line a decoding round that drafted (appended) - the tag (ids: the CLI's run, p<n>: a
@@ -397,6 +445,24 @@ const char* ds4_env(const char* name) {
     return v != nullptr ? v : std::getenv(name);
 }
 
+bool no_base_reuse() {
+    static const bool on = std::getenv("DS4_NO_BASE_REUSE") != nullptr;
+    return on;
+}
+
+void note_presence_switches() {
+    static const char* const names[] = {
+        "DS4_TRACE_FEED", "DS4_DUMP_LOG", "DS4_KV_LOG", "DS4_PREFIX_LOG", "DS4_PREFETCH_LOG", "DS4_KV_HIDDEN",
+        "DS4_NO_BASE_REUSE", "DS4_CACHE_STATIC", "DS4_CACHE_FREEZE", "DS4_FORCE_CHUNKS", "DS4_FORCE_WINDOWS",
+        "DS4_FORCE_COLD",
+    };
+    for (const char* n : names)
+        if (const char* v = std::getenv(n); v != nullptr && !maya::platform::env_switch_value(v))
+            std::fprintf(stderr, "ds4: WARNING: %s is set to \"%s\", and this switch is taken as set (ON) whatever its "
+                                 "value: unset it to turn it off\n",
+                         n, v);
+}
+
 // DS4_DRAFT_COST=1 (MAYA_DS4_DRAFT_COST): DSpark's window by what a verified row costs on this PC, in place of the
 // fixed cut on the product of the confidences (MAYA_DS4_DSPARK_CUM) - the cost-aware window of
 // maya/spec/draft_policy.hpp.  Under the floor on each draft's own confidence (dspark_conf), a request alone verifies
@@ -438,15 +504,15 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         std::vector<float> conf;
         // (the lookup's proposal first: with one, the drafter makes its first row even past the cut - the lazy head
         //  would skip it at a cut first draft, leaving none to weigh the lookup against; past it, the lazy cut)
-        const int k = lk != nullptr ? lk->sfx.propose(std::min(room, m.verify_max()) - 1, lk->buf.data()) : 0;
+        const int k = lk != nullptr ? lk->propose(std::min(room, m.verify_max()) - 1) : 0;
         // a trusted lookup (Lookup, above): its window verified alone, no draft this round
         static const bool trust_on = [] {
             const char* e = ds4_env("DS4_LOOKUP_TRUST");
             return e == nullptr || std::atoi(e) != 0;
         }();
         const bool trust = k > 0 && (lk->trust_req < 0 ? trust_on : lk->trust_req != 0);
-        if (trust && lk->draft_ms > 0.0 && lk->policy.trust(lk->t_mtp, k, lk->sfx.last_match())) {
-            match = lk->sfx.last_match();
+        if (trust && lk->draft_ms > 0.0 && lk->policy.trust(lk->t_mtp, k, lk->last_match())) {
+            match = lk->last_match();
             const int t = lk->policy.choose(lk->t_mtp, k, match).t;
             const std::vector<int> lw(lk->buf.begin(), lk->buf.begin() + (t - 1));
             int acc = 0, next = -1;
@@ -457,6 +523,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             out.push_back(next);
             offered = t - 1;
             accepted = acc;
+            maya::ds4::dspark_context_observe(offered, accepted);
             const double ms = now_ms() - t0 + lk->draft_ms;   // (as a round that drafted: the policy's costs stay alike)
             if (dc != nullptr) dc->alone.observe_cost(t, ms);
             lk->policy.observe(true, t, acc, match, ms);
@@ -469,13 +536,17 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         // the round's cut for the lazy drafter: the drafts-cost window keeps the drafts under the floor alone (no
         // running product), the plain cut the product too
         const bool dc_win = dc != nullptr && cum_min < 0;
-        if (!dc_win && cum_min < 0) cum_min = dspark_cum_default();
+        if (!dc_win && cum_min < 0) {
+            cum_min = dspark_cum_default();
+            cum_min = maya::ds4::dspark_context_cut(cum_min, m.pos());
+        }
         const int max_n = dc_win ? std::min(room - 1, maya::spec::DraftPolicy::kMaxT - 1) : room - 1;
         const double td = now_ms();
         if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, conf_min,
                      dc_win ? 0.0f : cum_min, k > 0 ? 1 : 0))
             return false;
         if (lk != nullptr) lk->draft_ms = lk->draft_ms > 0.0 ? 0.9 * lk->draft_ms + 0.1 * (now_ms() - td) : now_ms() - td;
+        m.prefetch_drafts(drafts, conf);
         const int made = (int) drafts.size();
         int keep = 0;
         if (dc != nullptr) dc->alone.set_context(m.pos());
@@ -488,7 +559,10 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             dc->alone.chain(conf.data(), n, q);
             keep = dc->alone.window(q, n, room) - 1;
         } else {
-            if (cum_min < 0) cum_min = dspark_cum_default();
+            if (cum_min < 0) {
+                cum_min = dspark_cum_default();
+                cum_min = maya::ds4::dspark_context_cut(cum_min, m.pos());
+            }
             float cum = 1.0f;
             while (keep < (int) drafts.size() && keep < room - 1 && conf[(size_t) keep] >= conf_min &&
                    (cum *= conf[(size_t) keep]) >= cum_min)
@@ -497,7 +571,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         bool from_lk = false;
         if (lk != nullptr) lk->t_mtp = keep + 1;
         if (lk != nullptr && !drafts.empty() && !m.drafts_sampled()) {
-            match = lk->sfx.last_match();
+            match = lk->last_match();
             if (k > 0 && lk->buf[0] == drafts[0]) {
                 const maya::spec::DraftPolicy::Pick pk = lk->policy.choose(keep + 1, k, match);
                 if (pk.lookup) {
@@ -517,6 +591,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             out.push_back(next);
             offered = keep;
             accepted = acc;
+            maya::ds4::dspark_context_observe(offered, accepted);
             if (dc != nullptr) {   // (the round's time by its rows, the lookup's windows too; DSpark's drafts' verdicts)
                 dc->alone.observe_cost(keep + 1, now_ms() - t0);
                 if (!from_lk) dc->alone.observe_drafts(conf.data(), keep, acc);
@@ -537,8 +612,8 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     // lookup's drafts alone, where the policy expects more committed tokens a millisecond from them than from a plain
     // step - each a point to verify(), as beside DSpark
     if (lk != nullptr && !drafter && room > 1) {
-        const int k = lk->sfx.propose(std::min(room, m.verify_max()) - 1, lk->buf.data());
-        match = lk->sfx.last_match();
+        const int k = lk->propose(std::min(room, m.verify_max()) - 1);
+        match = lk->last_match();
         maya::spec::DraftPolicy::Pick pk;
         if (k > 0) pk = lk->policy.choose(1, k, match);
         if (pk.lookup && pk.t > 1) {
@@ -551,6 +626,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             out.push_back(next);
             offered = (int) drafts.size();
             accepted = acc;
+            maya::ds4::dspark_context_observe(offered, accepted);
             lk->policy.observe(true, pk.t, acc, match, now_ms() - t0);
             ++lk->windows;
             lk->offered += offered;
@@ -629,6 +705,10 @@ struct Req {
     // For measuring a prompt read again (a repeated prompt is otherwise taken back, not read).  One conversation
     // only; without it, as before
     bool cold = false;
+    // prefill=1: the prompt is read and kept as any request's is (its KV / prefix state, marks and cache ticks), but
+    // no token is generated - the request ends with DONE 0; its max_new is not used (GEN 1 prefill=1 == GEN 0
+    // prefill=1).  The server's prompt-only turn, to warm a conversation before the answer that follows
+    bool prefill = false;
 };
 
 // A prompt's picture: where its span starts, its pixels (the server's resize: RGB rows, both sides multiples of the
@@ -756,6 +836,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "rid") r.rid = std::atoll(v.c_str());
         else if (k == "ablate") r.ablate = std::atoi(v.c_str()) != 0;
         else if (k == "cold") r.cold = std::atoi(v.c_str()) != 0;
+        else if (k == "prefill") r.prefill = std::atoi(v.c_str()) != 0;
         else if (k == "marks") {
             for (int x : parse_ids(v))
                 if (x > 0) r.marks.push_back(x);
@@ -775,6 +856,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
             }
         }
     }
+    if (r.prefill) r.max_new = 0;   // (prefill=1: no token is made, so max_new does not bound the request)
     return !r.ids.empty() && (!geni || !r.file.empty());
 }
 
@@ -827,6 +909,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
           Lookup* lk, DraftCost* dc) {
     const maya::ds4::Stats s_serve0 = m.stats();   // (DS4_PROF: the whole serve's windows, the shutdown line)
     std::vector<int> eos = parse_ids(eos_list);
+    note_presence_switches();
+    if (std::getenv("DS4_CACHE_STATIC") != nullptr && !m.cache_freeze(60000))
+        std::fprintf(stderr, "ds4: static expert cache requested but freeze timed out\n");
     // (MAYA_MIXED_FRONT: the first layers here, the rest in a second engine - pictures and log-probabilities are not
     //  carried through it: the server is told there are none, and a request that asks is refused below)
     const bool mixed = m.pool_front();
@@ -1281,8 +1366,27 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<int32_t> tokens;
         std::vector<uint8_t> data;
         uint64_t used = 0;
+        maya::ds4::KvBlockHeader kv;   // Phase 1 metadata: no KV reuse yet
     };
     std::vector<Prefix> prefixes;
+    // (the snapshots of a prompt's segment boundaries live in prefix_replay's own store below; an earlier second
+    // store of the same blocks was written and never read)
+    const bool replay_on = [] {
+        const char* v = std::getenv("DS4_KV_REPLAY");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (replay_on)
+        std::fprintf(stderr, "ds4 kv-replay: enabled=%d state_gb=%s static=%d no_base=%d\n", (int) replay_on,
+                     std::getenv("DS4_KV_STATE_GB") ? std::getenv("DS4_KV_STATE_GB") : "default",
+                     std::getenv("DS4_CACHE_STATIC") != nullptr, std::getenv("DS4_NO_BASE_REUSE") != nullptr);
+    const bool replay_ready = replay_on && std::getenv("DS4_CHUNK_EXACT") != nullptr &&
+                              std::getenv("DS4_CACHE_FREEZE") != nullptr && std::getenv("DS4_FORCE_CHUNKS") != nullptr &&
+                              std::getenv("DS4_CACHE_STATIC") != nullptr && std::getenv("DS4_NO_BASE_REUSE") != nullptr &&
+                              [] { const char* v = std::getenv("MAYA_DS4_PROMPT_SKIP"); return v != nullptr && std::atoi(v) == 0; }();
+    maya::ds4::PrefixReplay prefix_replay{[] {
+        const char* v = std::getenv("DS4_KV_STATE_GB");
+        return v != nullptr ? (size_t) (std::atof(v) * 1073741824.0) : (size_t) (1ull << 30);
+    }()};
     uint64_t prefix_clock = 0;
     const int prefix_max = m.marks_cap() > 0 ? std::max(0, (int) env_num("MAYA_DS4_PREFIX_KEEP", 2)) : 0;
     const uint64_t prefix_budget = (uint64_t) (std::max(0.0, env_num("MAYA_DS4_PREFIX_GB", 2)) * 1073741824.0);
@@ -1296,6 +1400,22 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 (best >= 0 && t.size() <= prefixes[(size_t) best].tokens.size()))
                 continue;
             if (!std::equal(t.begin(), t.end(), prompt.begin())) continue;
+            static const bool kv_guard = std::getenv("DS4_KV_MERGE") != nullptr &&
+                                         std::atoi(std::getenv("DS4_KV_MERGE")) != 0;
+            if (kv_guard && prefixes[i].kv.token_hash != 0) {
+                const auto& h = prefixes[i].kv;
+                const size_t start = (size_t) h.start_token, end = (size_t) h.end_token;
+                if (end > t.size() || start > end) continue;
+                const uint64_t th = maya::ds4::kv_hash64(t.data() + start, (end - start) * sizeof(int32_t));
+                const uint64_t ch = maya::ds4::kv_hash64(prompt.data(), end * sizeof(int32_t));
+                if (th != h.token_hash || ch != h.context_hash) {
+                    if (std::getenv("DS4_KV_LOG"))
+                        std::fprintf(stderr, "ds4 kv-guard: reject block %zu..%zu token=%llx/%llx ctx=%llx/%llx\n",
+                                     start, end, (unsigned long long) th, (unsigned long long) h.token_hash,
+                                     (unsigned long long) ch, (unsigned long long) h.context_hash);
+                    continue;
+                }
+            }
             bool pic = false;   // (a picture inside the start: its KV needs that picture - none is kept)
             for (const Pic& q : want) pic = pic || (size_t) q.start < t.size();
             if (!pic) best = (int) i;
@@ -1304,7 +1424,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     };
     // the state as the read keeps it at a shared start: kept apart (a copy of it), unless it already is
     const auto prefix_keep = [&]() {
+        if (no_base_reuse()) return;   // (never taken back under DS4_NO_BASE_REUSE: prefix_find is skipped there)
         const std::vector<int32_t>& t = m.tokens();
+        if (std::getenv("DS4_KV_LOG"))
+            std::fprintf(stderr, "ds4 prefix_keep: tokens=%zu max=%d min=%zu abl=%d\n", t.size(), prefix_max,
+                         prefix_min, (int) m.ablating());
         if (prefix_max <= 0 || t.size() < prefix_min || m.ablating()) return;   // (nor an abliterated start)
         for (Prefix& p : prefixes)
             if (p.tokens == t) {
@@ -1322,6 +1446,20 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         if (bytes > prefix_budget) return;
         p.tokens = t;
         p.used = ++prefix_clock;
+        {
+            const size_t block = std::getenv("DS4_KV_BLOCK") ? (size_t) std::max(0, std::atoi(std::getenv("DS4_KV_BLOCK"))) : 2048;
+            const size_t start = block > 0 && t.size() > block ? t.size() - block : 0;
+            p.kv.block_index = block ? (uint32_t) (t.size() / block) : 0;
+            p.kv.start_token = start;
+            p.kv.end_token = t.size();
+            p.kv.token_hash = maya::ds4::kv_hash64(t.data() + start, (t.size() - start) * sizeof(int32_t));
+            p.kv.context_hash = maya::ds4::kv_hash64(t.data(), t.size() * sizeof(int32_t));
+            p.kv.layer_count = 0;   // filled when blocks carry per-layer payloads
+            if (std::getenv("DS4_KV_LOG"))
+                std::fprintf(stderr, "ds4 kv-block: start=%llu end=%llu token=%llx context=%llx layers=%u\n",
+                             (unsigned long long) p.kv.start_token, (unsigned long long) p.kv.end_token,
+                             (unsigned long long) p.kv.token_hash, (unsigned long long) p.kv.context_hash, p.kv.layer_count);
+        }
         prefixes.push_back(std::move(p));
         uint64_t total = 0;
         for (const Prefix& x : prefixes) total += x.data.size();
@@ -1568,6 +1706,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     }();
     maya::ds4::TailCost tail_cost;
     const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P) -> bool {
+        if (std::getenv("DS4_FORCE_COLD") != nullptr) r.cold = true;   // isolation test: no kept state
         const double t0 = now_ms();
         P.t0 = t0;
         P.v0 = maya::core::vram_mark(g_vram_gpus);
@@ -1603,9 +1742,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // abliteration: a state read with the projection on shares nothing with a request that has it off, and the
         // other way round - the conversation starts over (an abliterated one is never kept as a slot or a shared start:
         // slot_put / prefix_keep, so none is taken back either)
+        const bool no_base = no_base_reuse();
         const bool abl = m.ablate_loaded() && (r.ablate >= 0 ? r.ablate != 0 : abl_default);
         const bool abl_flip = m.ablate_loaded() && abl != m.ablating();
-        if (abl_flip || r.cold) c = 0;   // (cold=1: nothing shared with the state)
+        // Exact in-place continuation of the live conversation in VRAM is safe under frozen placement
+        // (DS4_KV_REPLAY_PROD) and avoids a RAM restore + suffix re-read on consecutive agent turns.
+        // DS4_NO_CONTINUE=1 disables it (e.g. for isolated replay-only benchmarks).
+        const size_t c_live = (abl_flip || r.cold || std::getenv("DS4_NO_CONTINUE") != nullptr) ? 0 : c;
+        if (abl_flip || r.cold || no_base) c = 0;   // (cold=1 / no_base: skip upstream prefix_find/slot_take/m.restore)
         size_t from = 0;
         bool continued = false;
         // a kept shared start is no conversation: prefix_take leaves it in the model when a prompt that begins with it
@@ -1626,8 +1770,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // share, which is no kept shared start - and the prompt that continues that state may continue a conversation
         // set aside a moment ago (597,305 tokens kept, 590K read again from a 7,022-token state).  The take below
         // brings it back, as it does on a conversation that holds another one; a gain under a prompt chunk's worth
-        // (2048 tokens: the one-GPU chunk) is read in place
-        const bool in_place = !state_is_prefix && n_state > 0 && c == n_state && n_state < r.ids.size();
+        // (2048 tokens: the one-GPU chunk) is read in place.
+        // (c_live: DS4_NO_CONTINUE / a cold read / an abliteration flip keep the in-place continuation off)
+        const bool in_place = !state_is_prefix && n_state > 0 && c_live == n_state && n_state < r.ids.size();
         size_t slot_len = 0;
         const bool slot_covers_more = in_place && !abl && !r.cold &&
                                       slot_best(r.ids, pics, n_state + (size_t) 2048, slot_len) != SIZE_MAX;
@@ -1636,6 +1781,25 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             continued = true;
         }
         else {
+            bool replayed = false;
+            if (replay_ready && !state_is_prefix && !abl && !r.cold) {
+                maya::ds4::PrefixReplayKey rk;
+                if (prefix_replay.find(r.ids, rk) && rk.end_token > 0 && rk.end_token < r.ids.size()) {
+                    std::string re;
+                    const int nsuf = (int) r.ids.size() - (int) rk.end_token;
+                    const auto rr = prefix_replay.restore(m, rk, re);
+                    prefix_replay.note(rr);
+                    if (rr == maya::ds4::PrefixReplayResult::Hit) {
+                        from = rk.end_token;
+                        replayed = true;
+                        held.clear();
+                        if (std::getenv("DS4_KV_LOG"))
+                            std::fprintf(stderr, "ds4 kv-replay: hit end=%u suffix=%d\n", rk.end_token, nsuf);
+                    } else if (std::getenv("DS4_KV_LOG"))
+                        std::fprintf(stderr, "ds4 kv-replay: fallback reason=%d %s\n", (int) rr, re.c_str());
+                }
+            }
+            if (!replayed) {
             // CONVERSATION SLOTS: this prompt does not continue the conversation in the model - that one is set aside
             // first (another one takes the model, and its state is lost otherwise), then the kept conversation this
             // prompt does continue is taken back - if it goes further back than the checkpoints the state itself holds
@@ -1646,10 +1810,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             bool whole = false;
             // (a kept shared start, when it covers more than the state itself can go back to; a kept conversation
             //  only when it covers more than either)
-            const int pi = abl || r.cold ? -1 : prefix_find(r.ids, pics, rs > 0 ? (size_t) rs : 0);
+            const int pi = abl || r.cold || no_base ? -1 : prefix_find(r.ids, pics, rs > 0 ? (size_t) rs : 0);
             const size_t plen = pi >= 0 ? prefixes[(size_t) pi].tokens.size() : 0;
             const size_t back =
-                abl || r.cold ? 0 : slot_take(r.ids, pics, std::max(rs > 0 ? (size_t) rs : 0, plen), whole);
+                abl || r.cold || no_base ? 0 : slot_take(r.ids, pics, std::max(rs > 0 ? (size_t) rs : 0, plen), whole);
             beat();
             if (back > 0) {
                 from = back;
@@ -1657,11 +1821,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             } else if (pi >= 0 && prefix_take(pi)) {
                 from = plen;
                 held.clear();
-            } else if (!r.cold && rs >= 0 && m.restore(limit))
+            } else if (!r.cold && !no_base && rs >= 0 && m.restore(limit))
                 from = (size_t) m.pos();
             else m.reset();
+            }
         }
         if (abl_flip && from == 0 && m.pos() != 0) m.reset();
+        if (std::getenv("DS4_PREFIX_LOG") != nullptr)
+            std::fprintf(stderr, "ds4 prefix: prompt=%zu state=%zu common=%zu from=%zu continued=%d\n",
+                         r.ids.size(), n_state, c, from, (int) continued);
         m.set_ablate(abl);
         if (from == 0) held.clear();   // (a slot that came back set held itself: its pictures' marks, not only start
                                        //  and hash, so the spans already in the KV are not encoded again)
@@ -1804,10 +1972,88 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         m.set_progress(progress);
         // (DS4_LAST_WINDOW=1: the last token in a window of its own after the checkpoint, as before - for A/B runs)
         static const bool last_window = std::getenv("DS4_LAST_WINDOW") != nullptr;
+        static const size_t prefix_segment = [] {
+            const char* v = std::getenv("DS4_PREFIX_SEGMENT");
+            return v != nullptr ? (size_t) std::max(0, std::atoi(v)) : (size_t) 0;
+        }();
+        // DS4_PREFIX_RUN (with DS4_PREFIX_SEGMENT): a prompt is read in runs of so many tokens, and every segment boundary
+        // inside a run is kept on the way and snapshotted in place after it (ds4_prefix_run.hpp) - the read is not cut
+        // at the boundaries, and the replay keeps them all.  Unset, or under two segments: a cut at every boundary, as before
+        static const int64_t prefix_run = [] {
+            const char* v = std::getenv("DS4_PREFIX_RUN");
+            return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 0;
+        }();
+        // DS4_PREFIX_RUN_CHUNK - the chunks a run is cut into, and a read's result depends on its chunking (every chunk
+        // streams the experts it picks, so a narrow chunk pays that again and again - but every row of a run goes through
+        // every layer, its points need them, and a row of a wide chunk costs more there: the cheapest is in between):
+        //   "cuts"          as the pieces of the cuts are: the read in runs is the read with cuts, bit for bit, and about a
+        //                  fifth faster (the drain between the pieces saved, the chunks the same)
+        //   "prompt" or none as the prompt's whole read in one call would be cut: its length over ten, 1024 rows under
+        //                  10K tokens and 8192 over 80K.  Another rounding than the cuts' (as a restart's other placement is);
+        //                  the replay keeps its contract: a prompt sent again is restored at the last boundary and reads
+        //                  its rest to the same logits
+        //   a number        as a read of so many tokens would be cut.  32768 (3,280 rows) measured the fastest on the llm
+        //                  host: 1.1-1.2 ms a token in a run, against 1.25-1.39 at 8192 rows and 2.2-2.4 at 1024
+        static const int64_t run_chunk = [] {
+            const char* v = std::getenv("DS4_PREFIX_RUN_CHUNK");
+            if (v == nullptr || std::strcmp(v, "prompt") == 0) return (int64_t) -1;
+            if (std::strcmp(v, "cuts") == 0) return (int64_t) 0;
+            return (int64_t) std::max(0LL, std::atoll(v));
+        }();
+        // DS4_PREFIX_RUN_TAIL (unset or 1: on; 0: off): the rest of a prompt after its last boundary rides in the run that
+        // reaches it, chunked as the call a replay makes of it would be - one boundary fewer, which every piece pays for
+        // with a fill and a drain of the pipeline - and the replay's own case reads to the same logits as before.  Off:
+        // the rest is a piece of its own.
+        static const bool run_tail = [] {
+            const char* v = std::getenv("DS4_PREFIX_RUN_TAIL");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        // DS4_KV_SPARSE_CAPTURE=1: tiered checkpoint retention (head <= milestone, tail <= milestone, middle at milestone)
+        static const int64_t kv_milestone = [] {
+            const char* sp = std::getenv("DS4_KV_SPARSE_CAPTURE");
+            if (sp == nullptr || std::atoi(sp) == 0) return (int64_t) 0;
+            const char* ms = std::getenv("DS4_KV_MILESTONE");
+            return ms != nullptr ? (int64_t) std::max(2048, std::atoi(ms)) : (int64_t) 16384;
+        }();
+        if (std::getenv("DS4_KV_LOG"))
+            std::fprintf(stderr, "ds4 piece: from=%zu done=%zu total=%zu seg=%zu run=%lld chunk=%lld unit=%d\n",
+                         from, P.done, total, prefix_segment, (long long) prefix_run, (long long) run_chunk, m.feed_unit());
         m.set_cancel(stop_now);
         std::string err;
         bool ok = true, stopped = false;
+        size_t next_seg = prefix_segment > 0 ? ((P.done / prefix_segment) + 1) * prefix_segment : 0;
+        // (the prompt's rest after its last boundary may ride in the run that reaches it - one boundary fewer to fill and
+        //  drain the pipeline for - when the model reads the call a replay makes of it in chunks: ds4_prefix_run.hpp.  Not
+        //  with a restore point in that rest: then it is read as one call keeping the point on the way, as a replay
+        //  reads it, and the run stops at the boundary as before)
+        const int64_t last_b = (int64_t) total > 0 && prefix_segment > 0 ? ((int64_t) total - 1) / (int64_t) prefix_segment * (int64_t) prefix_segment : 0;
+        const bool cut_in_tail = P.next_cut < P.cuts.size() && (size_t) last_b < (size_t) P.cuts.back().pos;
+        const bool ride = prefix_run > 0 && prefix_segment > 0 && run_tail && last_b > (int64_t) P.done && !cut_in_tail &&
+                          (size_t) ((int64_t) total - last_b) <= (size_t) m.feed_unit() &&
+                          m.chunked_call((int) ((int64_t) total - last_b));
         while (ok && P.done < total) {
+            // (a read in runs ends where a stop is - a request's restore point - which is not always on a boundary: a
+            //  boundary alone is snapshotted here; the boundaries before it were, from their points)
+            if (prefix_segment > 0 && next_seg > 0 && P.done >= next_seg && P.done < total &&
+                (prefix_run <= 0 || P.done % prefix_segment == 0)) {
+                const bool kv_log = std::getenv("DS4_KV_LOG") != nullptr;
+                if (kv_log)
+                    std::fprintf(stderr, "ds4 prefix_segment: done=%zu next=%zu seg=%zu\n", P.done, next_seg,
+                                 prefix_segment);
+                prefix_keep();
+                // the snapshot of this boundary for a later replay (DS4_KV_HIDDEN names these snapshots' switch,
+                // as before): one capture - PrefixReplay::capture takes the state and its slot itself
+                if (replay_ready && std::getenv("DS4_KV_HIDDEN") != nullptr) {
+                    const uint32_t end = (uint32_t) m.pos();
+                    if (maya::ds4::kv_should_capture((int64_t) end, (int64_t) total, kv_milestone)) {
+                        const uint32_t start = end >= (uint32_t) prefix_segment ? end - (uint32_t) prefix_segment : 0;
+                        std::string re;
+                        if (!prefix_replay.capture(m, start, end, re) && kv_log)
+                            std::fprintf(stderr, "ds4 kv-replay: capture skip: %s\n", re.c_str());
+                    }
+                }
+                next_seg = ((P.done / prefix_segment) + 1) * prefix_segment;
+            }
             if (stop_now()) {
                 stopped = true;
                 break;
@@ -1815,7 +2061,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (P.done - start >= piece) break;
             // (a restore point: the read stops there, and a piece tells the model of the prompt only up to it - the
             //  state kept at the point is the one a whole read up to it leaves)
-            const size_t upto = P.next_cut < P.cuts.size() ? (size_t) P.cuts[P.next_cut].pos : total;
+            size_t upto = P.next_cut < P.cuts.size() ? (size_t) P.cuts[P.next_cut].pos : total;
+            if (prefix_segment > 0) {
+                const size_t seg_end = ((P.done / prefix_segment) + 1) * prefix_segment;
+                if (seg_end < upto) upto = seg_end;
+            }
             size_t n = std::min<size_t>({(size_t) m.feed_unit(), upto - P.done, piece - (P.done - start)});
             // (the rest of the prompt in one read that keeps the restore points left on the way, where that costs
             //  at most a chunk's rows more than stopping at each - a run of chunks has a fixed cost of its own, the
@@ -1827,18 +2077,55 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const bool start_kept = prefix_max > 0 && P.from == 0 && P.next_cut == 0 && P.next_cut < P.cuts.size() &&
                                     P.cuts[0].shared && (size_t) P.cuts[0].pos >= prefix_min;
             if (P.next_cut < P.cuts.size() && !last_window && !start_kept && rest <= (size_t) m.feed_unit() &&
-                rest <= piece - (P.done - start)) {
+                rest <= piece - (P.done - start) &&
+                (prefix_segment == 0 || rest <= prefix_segment)) {
                 std::vector<int64_t> rel;
                 for (size_t j = P.next_cut; j < P.cuts.size(); ++j) rel.push_back(P.cuts[j].pos - (int64_t) P.done);
                 if (m.marks_inside((int) rest, rel))
                     for (size_t j = P.next_cut; j < P.cuts.size(); ++j) inner.push_back({P.cuts[j].pos, P.cuts[j].shared});
             }
             if (!inner.empty()) n = rest;
+            // (a read in runs - only where the read above did not take the rest with its restore points on the way: the
+            //  piece reads on to its run's end, the boundaries inside it kept on the way for the snapshots taken of them
+            //  after it, ds4_prefix_run.hpp)
+            std::vector<std::pair<int64_t, bool>> own;
+            if (prefix_run > 0 && prefix_segment > 0 && !last_window && inner.empty()) {
+                // (not through a plan that would leave early rows KV-only: the call a replay makes has no such cut)
+                const int64_t first_b = ((int64_t) P.done / (int64_t) prefix_segment + 1) * (int64_t) prefix_segment;
+                const maya::ds4::RunPlan run = maya::ds4::prefix_run_plan(
+                    (int64_t) P.done, (int64_t) total, (int64_t) prefix_segment, prefix_run, maya::ds4::Model::points_cap(),
+                    P.next_cut < P.cuts.size() ? (int64_t) P.cuts[P.next_cut].pos : 0,
+                    ride && !m.run_skips((int) (first_b - (int64_t) P.done)));
+                if (run.run) {
+                    const size_t n_run = std::min<size_t>({(size_t) m.feed_unit(), (size_t) run.upto - P.done,
+                                                          piece - (P.done - start)});
+                    // (the boundaries are positions; the model asks for rows of the piece)
+                    const std::vector<int64_t> bounds = maya::ds4::run_points((int64_t) P.done, (int64_t) n_run,
+                                                                                 (int64_t) prefix_segment);
+                    std::vector<int64_t> rows;
+                    for (int64_t b : bounds) rows.push_back(b - (int64_t) P.done);
+                    if (!rows.empty() && m.points_inside((int) n_run, rows)) {   // (else: the piece ends where it would without runs)
+                        upto = (size_t) run.upto;
+                        n = n_run;
+                        for (int64_t b : bounds) own.push_back({b, false});
+                    }
+                }
+            }
             // (the prompt's end: the last token in the same run, the checkpoint before it kept on the way)
             const bool fin = P.done + n == total;
             size_t took = n;   // (fewer: a yield - the model ended the run early, the rest a later piece's)
             const double f0 = P.tail_at >= 0 ? now_ms() : 0.0;   // (TailCost: the run's wall time)
-            if (!inner.empty()) {
+            if (!own.empty()) {
+                // (a piece of a prompt in runs: the last token's logits and the checkpoint before it only at the prompt's end)
+                const int chunk_as = run_chunk == 0 ? (int) prefix_segment   // (the cuts' chunks)
+                                    : run_chunk > 0      ? (int) std::min<int64_t>(run_chunk, INT_MAX)
+                                                        : (int) std::min<size_t>(total, INT_MAX);   // (the prompt's)
+                // (a run through the prompt's end: the rest after its last boundary rides in it, chunked as the call a
+                //  replay makes of it)
+                const int tail_at = fin && last_b > (int64_t) P.done ? (int) (last_b - (int64_t) P.done) : -1;
+                ok = m.feed_marks(r.ids.data() + P.done, (int) n, fin ? 1 : 0, fin ? 1 : -1, own, err, true, chunk_as, tail_at);
+                if (ok) took = (size_t) m.fed();
+            } else if (!inner.empty()) {
                 ok = m.feed_marks(r.ids.data() + P.done, (int) n, 1, 1, inner, err);
                 if (ok) took = (size_t) m.fed();
                 // (the points the read went past: kept by it)
@@ -1870,6 +2157,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 }
             }
             P.done += took;
+            // (a read in runs: the boundaries it kept on the way, each snapshotted in place from its point.  The run's
+            //  end, on a boundary, is snapshotted at the top of the loop, as a cut's would be)
+            if (ok && !own.empty() && replay_ready && std::getenv("DS4_KV_HIDDEN") != nullptr) {
+                const bool kv_log = std::getenv("DS4_KV_LOG") != nullptr;
+                for (int64_t p : m.points()) {
+                    if (!maya::ds4::kv_should_capture(p, (int64_t) total, kv_milestone)) continue;
+                    std::string re;
+                    if (!prefix_replay.capture_at(m, (uint32_t) (p - prefix_segment), (uint32_t) p, re) && kv_log)
+                        std::fprintf(stderr, "ds4 kv-replay: capture skip: %s\n", re.c_str());
+                }
+            }
             beat();
             if (ok && P.next_cut < P.cuts.size() && P.done == (size_t) P.cuts[P.next_cut].pos) {
                 const bool sh = P.cuts[P.next_cut].shared;
@@ -1945,6 +2243,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         prompt_end(P);
         return true;
     };
+    const bool prof_on = m.prof_enabled();   // (DS4_PROF: one PROFILE line a request)
+    long long prof_req = 0;                  // (the PROFILE line's req: 1, 2, ... over the requests profiled)
     const bool multi = m.seq_count() > 1;
     while (!multi) {   // one conversation: a request at a time
         end_if_broken();   // (the last request's DONE is out, on every path that ended it)
@@ -1976,6 +2276,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         if (r.seed != 0) counter = 0;
         Prompt P;
         if (!prompt_in(r, geni, "", [&in] { return in.stop.load(); }, P)) continue;
+        double prof_ms[4] = {};   // (DS4_PROF: this request's prompt GPU time by stage, its runs summed)
+        if (prof_on) m.prof_take(prof_ms);
         const double t0 = P.t0;
         const maya::ds4::Stats s0 = P.s0;
         const size_t from = P.from;
@@ -1999,11 +2301,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         std::isfinite(r.pen_freq) ? r.pen_freq : 0.0f, std::isfinite(r.pen_present) ? r.pen_present : 0.0f);
         m.set_logit_bias(r.bias);
         m.set_logprobs(r.logprobs);   // (logprobs=<k>: each token's row, kept as its token is: tok_lp, got_lp)
-        int tok = m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, counter++);
+        int tok = r.prefill ? -1 : m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, counter++);
         std::vector<int> got;
         maya::ds4::LogprobRow tok_lp;
         std::vector<maya::ds4::LogprobRow> got_lp;
-        if (r.logprobs >= 0) tok_lp = lp_take(m, 1).back();
+        if (!r.prefill && r.logprobs >= 0) tok_lp = lp_take(m, 1).back();
         if (lk) lk->start(m.tokens());
         const long long lk_w0 = lk ? lk->windows : 0, lk_o0 = lk ? lk->offered : 0, lk_a0 = lk ? lk->accepted : 0,
                         lk_t0 = lk ? lk->trusted : 0;
@@ -2019,6 +2321,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         //  past the budget, and the round at it is a plain step whose next token, not fed yet, becomes think_end)
         bool in_think = r.think_budget > 0 && r.think_end >= 0;
         for (;;) {
+            if (r.prefill) break;   // prefill=1: the prompt is read (and kept for the next request), no token is made
             if (in.stop.load()) {
                 finish = "cancel";
                 break;
@@ -2035,7 +2338,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (r.logprobs >= 0) lp_out(-1, tok, tok_lp);
             beat();
             ++produced;
-            if (lk) lk->sfx.append(tok);
+            if (lk) lk->note_token(tok);
             if (in_think && tok == r.think_end) in_think = false;   // (closed: by the model, or by the budget)
             else if (in_think && r.soft_check(tok, produced)) r.soft_hit = true;   // (#746: closed like the budget)
             if (produced % 8 == 0) stat_line();
@@ -2089,7 +2392,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         if (dump_f != nullptr) std::fflush(dump_f);
         // (a stop within accepted drafts leaves the state past it: the next prompt shares less with it, and goes back to
         //  the checkpoint at this prompt's end)
-        stat_line();
+        if (!r.prefill) stat_line();   // (prefill=1: no answer, so no STAT over the prompt's run)
         const double t2 = now_ms();
         if (turn_trace)
             std::fprintf(stderr, "maya ds4 serve: trace got=%.1f parsed=%.1f read_start=%.1f read_end=%.1f first_t=%.1f end=%.1f\n",
@@ -2104,9 +2407,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::printf("DP kept=%lld offered=%lld ds_kept=%lld ds_offered=%lld lk_kept=%lld lk_offered=%lld "
                     "rounds=%lld%s\n",
                     d_acc, d_off, d_acc - lk_a, d_off - lk_o, lk_a, lk_o, lk_w, positions_kv(s_dec, se).c_str());
+        if (prof_on) profile_out(++prof_req, (long long) r.ids.size(), prof_ms);   // (DS4_PROF: before its DONE)
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld\n", produced, r.ids.size(), t1 - t0, t2 - t1,
                     finish, d_acc, d_off, from, (long long) ((se.experts - sd.experts) - (se.cpu_experts - sd.cpu_experts)),
                     (long long) (se.experts - sd.experts));
+        // HOSTRAM: the host's memory by consumer, after the request (the startup block; serve/server.py's /metrics)
+        for (const std::string& hr : m.hostram_lines()) std::printf("%s\n", hr.c_str());
         std::fflush(stdout);
         const auto& s = m.stats();
         std::fprintf(stderr,
@@ -2175,6 +2481,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             bool cool = false, in_think = false, done = false;
             bool reading = false;   // its prompt is being read, a piece a turn
             bool ended = false;     // it ended while its prompt was read (its DONE written)
+            double prof_ms[4] = {};   // (DS4_PROF: its prompt GPU time by stage, the read pieces summed)
             bool inflight = false;  // its token is in a pipelined step in flight (MAYA_DS4_PIPE)
             bool held = false;      // its token written, its step taken at the next round (the two groups evened)
             unsigned long long counter = 0;   // (its own: its picks the same alone or beside others)
@@ -2272,10 +2579,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         "rounds=%lld\n",
                         a.r.rid, a.d_acc, a.d_off, a.d_acc - a.lk_acc, a.d_off - a.lk_off, a.lk_acc, a.lk_off,
                         a.lk_win);
+            if (prof_on) profile_out(++prof_req, (long long) a.r.ids.size(), a.prof_ms);   // (DS4_PROF)
             std::printf("DONE %lld %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld\n", a.r.rid, a.produced, a.r.ids.size(),
                         a.t1 - a.P.t0, t2 - a.t1, a.finish, a.d_acc, a.d_off, a.P.from,
                         (long long) ((se.experts - a.sd.experts) - (se.cpu_experts - a.sd.cpu_experts)),
                         (long long) (se.experts - a.sd.experts));
+            // HOSTRAM: the host's memory by consumer, after the request (the startup block; serve/server.py's /metrics)
+            for (const std::string& hr : m.hostram_lines()) std::printf("%s\n", hr.c_str());
             std::fflush(stdout);
             std::fprintf(stderr,
                          "maya ds4 serve: request %lld: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), "
@@ -2298,6 +2608,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             a.t1 = now_ms();
             a.sd = m.stats();
             a.limit = a.r.max_new > 0 ? a.r.max_new : m.max_context() - (long long) a.r.ids.size();
+            if (a.r.prefill) {   // prefill=1: the prompt is read and kept, no token is made (its DONE follows)
+                a.finish = "length";
+                a.done = true;
+                return;
+            }
             a.in_think = a.r.think_budget > 0 && a.r.think_end >= 0;
             penalties(a.r);
             m.set_logprobs(a.r.logprobs);
@@ -2313,6 +2628,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const bool read = prompt_piece(a.r, " " + std::to_string(rid), [&in, rid] { return in.stopped(rid); }, a.P,
                                            piece);
             m.set_yield(nullptr);
+            if (prof_on) {   // (DS4_PROF: this piece's prompt GPU time by stage)
+                double pm[4] = {};
+                m.prof_take(pm);
+                for (int i = 0; i < 4; ++i) a.prof_ms[i] += pm[i];
+            }
             if (!read) {
                 a.ended = a.done = true;
                 return;
@@ -2526,7 +2846,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     beat();
                     ++a.produced;
                     ++busy_n;
-                    if (lk && lk_owner == a.r.rid) lk->sfx.append(a.tok);
+                    if (lk && lk_owner == a.r.rid) lk->note_token(a.tok);
                     if (a.in_think && a.tok == a.r.think_end) a.in_think = false;
                     else if (a.in_think && a.r.soft_check(a.tok, a.produced)) a.r.soft_hit = true;
                     bool eos_tok = false;
@@ -2639,7 +2959,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 // holds, its share of a window at most; then every one's token and drafts through the model at once
                 // (step_multi_spec) and each its verdict (verify_multi).  No drafts this round: a token of each.
                 // DS4_DRAFT_COST (DraftCost): the windows planned together instead, the rows in all a window at most
-                const int nn = (int) need.size(), share = m.verify_max() / nn;
+                const int nn = (int) need.size(), share = m.pipe_decode_active() ? std::min(m.verify_max(), m.pipe_rows_max() / nn) : m.verify_max() / nn;
                 const double t_step = now_ms();   // (DS4_DRAFT_COST: the step's time, its drafting included)
                 const auto cancel_all = [&] {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
@@ -2674,8 +2994,33 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 // (the drafter's argmax either way: verify_multi takes each draft as a point)
                 const int nd = (int) dsv.size();
                 const bool one_pass = nd > 1 && m.can_draft_multi(dsv.data(), nd);
-                if (nd > 1 && !one_pass) {   // (more drafters than one pass holds - four with DSpark's block: a drafter
-                                             //  pass each cost more than their drafts won, so a token of each)
+                static const bool pipe_draft5 = [] {
+                    const char* pe = std::getenv("DS4_PIPE_DECODE");
+                    if (pe != nullptr && std::atoi(pe) == 0) return false;
+                    const char* e = std::getenv("DS4_PIPE_DRAFT5");
+                    return e == nullptr || std::atoi(e) != 0;
+                }();
+                if (nd > 1 && !one_pass && pipe_draft5) {
+                    // #21 GPipe: draft in chunks of <= 4 (e.g. 4 + 1 for 5 concurrent agents) so all 5 keep DSpark!
+                    for (int off = 0; off < nd && !failed;) {
+                        int take = std::min(4, nd - off);
+                        while (take > 1 && !m.can_draft_multi(dsv.data() + off, take)) --take;
+                        if (take > 1) {
+                            std::vector<std::vector<int>> dd;
+                            std::vector<std::vector<float>> cc;
+                            failed = !m.draft_multi(dsv.data() + off, dys.data() + off, take, dd, cc, err);
+                            for (int j = 0; j < take && !failed; ++j) {
+                                drafts[(size_t) dix[(size_t) (off + j)]] = std::move(dd[(size_t) j]);
+                                confs[(size_t) dix[(size_t) (off + j)]] = std::move(cc[(size_t) j]);
+                            }
+                        } else {
+                            bind(dsv[(size_t) off]);
+                            failed = !m.draft(dys[(size_t) off], drafts[(size_t) dix[(size_t) off]],
+                                              confs[(size_t) dix[(size_t) off]], err);
+                        }
+                        off += take;
+                    }
+                } else if (nd > 1 && !one_pass) {
                     for (int j : dix) tried[(size_t) j] = 0;
                 } else if (one_pass) {
                     std::vector<std::vector<int>> dd;
@@ -3451,7 +3796,7 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
                 ms_spec += now_ms() - t0;
             }
         else {
-            const int share = m.verify_max() / N;
+            const int share = m.pipe_decode_active() ? std::min(m.verify_max(), m.pipe_rows_max() / N) : m.verify_max() / N;
             const double t0 = now_ms();
             for (;;) {
                 std::vector<int> sv;
@@ -3695,6 +4040,319 @@ int check_parts(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
     return same_last && same_again && same_toks ? 0 : 1;
 }
 
+// --points-check (tests): the --ids prompt read four ways in one load, a snapshot saved at every boundary of
+// DS4_POINTS_STEP tokens (2048) short of its last token:
+//   the cuts     as the server reads without runs (feed() up to each boundary, slot_save() there)
+//   the run      in runs of DS4_POINTS_RUN tokens (16384), the prompt's rest after its last boundary a piece of its own, the
+//                chunks as the prompt's whole read in one call would cut them (feed_marks with own): what the engine
+//                serves with DS4_PREFIX_RUN
+//   two more     the same in runs of DS4_POINTS_RUN and of four segments, both cut into chunks of 8192 rows: the same
+//                chunks, a boundary one keeps as a point the other ends a run on and saves as it stands
+// What must hold:
+//   - a cold read repeats itself bit for bit (the run read twice: without it no bit-for-bit comparison means anything);
+//   - the replay's own case: the state a read saved at the last boundary inside the prompt (a run's end, or the last of
+//     a run's points where the rest rides in the run), loaded, the rest read in one call as a replay reads it, gives the
+//     cold read's logits bit for bit and the cold read's state byte for byte but for the drafter's rings - for a prompt
+//     that ends on a boundary (24576) and one that ends inside a segment (23297) - and from there the same greedy tokens.
+//     With DS4_PREFIX_RUN_TAIL on (as served) the rest rides in the run that reaches it, chunked as that call: the same
+//     rows in the same chunks;
+//   - a point against a run's end at the same boundary, the same chunks of 8192: the same bytes but for the drafter's
+//     blocks' rings (a read keeps no state of those on the way: the next feed seeds them again), and loaded, the rest
+//     reads alike; the prompt's last-row logits are the same read in runs of either length;
+//   - a point is a consistent state: from an earlier boundary, the run's state loaded and the rest read in one call
+//     gives logits as near the cold read's as the cuts' own state does from there (the rest is another chunking for
+//     both: each is measured, and the run's must not stand out).
+// The greedy tokens are compared with the expert cache off (--no-expert-cache, as this check is run): with it on, which
+// lane computes an expert - and the order a chunk's experts are summed in - changes as the cache evolves, so a decode
+// step's low bits differ between two reads minutes apart (docs/SGN_KV_DETERMINISM.md).  Each replay case says how many
+// times the cache moved between its two reads, and, if the tokens differ, at which step and how far the logits were then.
+// Reported, not required: whether the run is the read with cuts.  With DS4_PREFIX_RUN_CHUNK=cuts it is, bit for bit;
+// with the prompt's own chunks it is another rounding, as a restart's other placement is.
+// (--no-expert-cache keeps the experts where the load put them.)
+int check_points(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
+    using maya::ds4::Model;
+    using maya::ds4::RunPlan;
+    std::string err;
+    const int N = (int) ids.size();
+    const char* se = std::getenv("DS4_POINTS_STEP"), *re = std::getenv("DS4_POINTS_RUN");
+    const int64_t S = std::max<int64_t>(16, se ? std::atoll(se) : 2048);
+    const int64_t R = std::max<int64_t>(4 * S, re ? std::atoll(re) : 16384);
+    const int64_t W = 4 * S;   // (a shorter run: its ends fall on boundaries a longer run keeps as points)
+    std::vector<int64_t> bounds;
+    for (int64_t b = S; b + 1 < N; b += S) bounds.push_back(b);   // (a point's, or a cut's: short of the last token)
+    if (bounds.size() < 3 || N - 2 < 2 * W) {
+        std::fprintf(stderr, "points check: --ids needs more than three boundaries of %lld tokens, and more than %lld tokens\n",
+                     (long long) S, (long long) (2 * W));
+        return 2;
+    }
+    const auto fail = [&](const char* what) {
+        std::fprintf(stderr, "points check: %s%s%s\n", what, err.empty() ? "" : ": ", err.c_str());
+        return 1;
+    };
+    struct Read {
+        std::vector<float> last;
+        std::vector<int> toks;
+        std::vector<std::vector<float>> trace;   // the logits each greedy step chose from
+        std::vector<uint8_t> end;                 // the state right after the read, saved as it stood
+        int64_t swaps = 0;                        // the expert cache's moves when the read began
+        std::map<int64_t, std::vector<uint8_t>> slot;
+        double ms = 0.0;
+    } cut, run, again, wide, four, other;   // (again: the run read a second time; other: a prompt 1279 tokens shorter)
+    const auto greedy = [&](std::vector<int>& t, std::vector<std::vector<float>>* trace = nullptr) -> bool {
+        if (trace) {
+            trace->emplace_back();
+            if (!m.logits(trace->back())) return false;
+        }
+        int tok = m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0);
+        t.push_back(tok);
+        for (int k = 1; k < n; ++k) {
+            if (!m.step(tok, true, err)) return false;
+            if (trace) {
+                trace->emplace_back();
+                if (!m.logits(trace->back())) return false;
+            }
+            tok = m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0);
+            t.push_back(tok);
+        }
+        return true;
+    };
+    {   // as the server reads with cuts: to each boundary, the state saved there
+        const double t0 = now_ms();
+        int64_t done = 0;
+        m.reset();
+        for (int64_t b : bounds) {
+            if (!m.feed(ids.data() + done, (int) (b - done), 0, err)) return fail("a read up to a boundary");
+            done = b;
+            m.slot_unhold();
+            if (m.slot_save(cut.slot[b], err) == 0) return fail("slot_save at a boundary");
+        }
+        if (!m.feed_mark(ids.data() + done, (int) (N - done), 1, 1, err) || !m.logits(cut.last) || !greedy(cut.toks))
+            return fail("the read with cuts");
+        cut.ms = now_ms() - t0;
+    }
+    // as a read in runs of `len` tokens, its chunks as a read of `chunk_as` tokens cuts them: the boundaries kept on
+    // the way and each saved from its point, a run's end on a boundary saved as it stands
+    // `of`: the prompt's length (ids' first `of` tokens: one that ends on a boundary, and one that does not)
+    int rode = 0, reads_run = 0;   // (the prompt's rest rode in the run that reached its last boundary: how many of the reads)
+    const auto read_runs = [&](int64_t len, int64_t chunk_as, Read& rd, int64_t of) -> bool {
+        const double t0 = now_ms();
+        int64_t done = 0;
+        rd.swaps = m.stats().swaps;
+        m.reset();
+        // (as the server decides it: the rest after the prompt's last boundary rides in the run that reaches it when the
+        //  model reads a call of it in chunks)
+        const int64_t last = (of - 1) / S * S;
+        const bool ride = last > 0 && m.chunked_call((int) (of - last));
+        ++reads_run;
+        while (done < of) {
+            const int64_t first_b = (done / S + 1) * S;
+            const RunPlan p = maya::ds4::prefix_run_plan(done, of, S, len, Model::points_cap(), 0,
+                                                           ride && !m.run_skips((int) (first_b - done)));
+            const int cnt = (int) (p.upto - done);
+            std::vector<std::pair<int64_t, bool>> own;
+            for (int64_t q : p.points) own.push_back({q, false});
+            const bool fin = p.upto == of;
+            if (!own.empty()) {
+                const int tail_at = fin && last > done ? (int) (last - done) : -1;
+                if (tail_at > 0) ++rode;
+                if (!m.feed_marks(ids.data() + done, cnt, fin ? 1 : 0, fin ? 1 : -1, own, err, true, (int) chunk_as, tail_at))
+                    return false;
+            } else if (fin) {
+                if (!m.feed_mark(ids.data() + done, cnt, 1, 1, err)) return false;
+            } else if (!m.feed(ids.data() + done, cnt, 0, err)) {
+                return false;
+            }
+            if (m.points() != p.points) {
+                err = "a run from " + std::to_string(done) + " to " + std::to_string(p.upto) + " kept " +
+                      std::to_string(m.points().size()) + " of its " + std::to_string(p.points.size()) + " boundaries";
+                return false;
+            }
+            for (int64_t q : p.points)
+                if (m.slot_save_at(q, rd.slot[q], err) == 0) return false;
+            if (p.upto < of && p.upto % S == 0) {
+                m.slot_unhold();
+                if (m.slot_save(rd.slot[p.upto], err) == 0) return false;
+            }
+            done = p.upto;
+        }
+        m.slot_unhold();   // (the state right after the read, before a token is generated: what the replay's case compares)
+        if (m.slot_save(rd.end, err) == 0) return false;
+        if (!m.logits(rd.last) || !greedy(rd.toks, &rd.trace)) return false;
+        rd.ms = now_ms() - t0;
+        return true;
+    };
+    // (a read of 10 x 8192 tokens asks for chunks of 8192 rows, the widest a read under 131072 tokens takes)
+    if (!read_runs(R, N, run, N)) return fail("the read in runs, the prompt's chunks");
+    if (!read_runs(R, N, again, N)) return fail("the read in runs, a second time");
+    if (!read_runs(R, 10 * W, wide, N)) return fail("the read in runs, chunks of 8192");
+    if (!read_runs(W, 10 * W, four, N)) return fail("the read in runs of four segments, chunks of 8192");
+    const int64_t N2 = N - 1279;   // (ends inside a segment: its last boundary is live, the rest 769 tokens)
+    if (!read_runs(R, N, other, N2)) return fail("the read in runs of the shorter prompt");
+    // two slots of the same position compared byte for byte: the same; as designed (only in the drafter's blocks'
+    // rings); or not the same, with how many bytes lie elsewhere
+    struct Cmp {
+        bool same = false, ok = false, has = false;
+        std::string note;
+    };
+    const auto compare = [&](int64_t b, const std::vector<uint8_t>& a, const std::vector<uint8_t>& c) {
+        Cmp r;
+        r.has = !a.empty() && !c.empty();
+        if (!r.has) return r;
+        if (a.size() != c.size()) {
+            r.note = std::to_string(a.size()) + " against " + std::to_string(c.size()) + " bytes";
+            return r;
+        }
+        std::vector<size_t> ring_at, ring_end;
+        std::vector<char> drafter;
+        for (const std::string& s : m.slot_spans(b)) {
+            size_t o = 0, wb = 0, cb = 0, e = 0;
+            int d = 0;
+            if (std::sscanf(s.c_str(), "%zu %zu %zu %zu %d", &o, &wb, &cb, &e, &d) != 5) return r;
+            ring_at.push_back(o);
+            ring_end.push_back(e);
+            drafter.push_back((char) (d != 0));
+        }
+        size_t in_drafter = 0, elsewhere = 0, li = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i] == c[i]) continue;
+            while (li < ring_end.size() && i >= ring_end[li]) ++li;
+            if (li < ring_end.size() && i >= ring_at[li] && drafter[li]) ++in_drafter; else ++elsewhere;
+        }
+        r.same = in_drafter + elsewhere == 0;
+        r.ok = elsewhere == 0;
+        if (!r.same)
+            r.note = std::to_string(in_drafter) + " in the drafter's rings" +
+                     (elsewhere ? ", " + std::to_string(elsewhere) + " ELSEWHERE" : "");
+        return r;
+    };
+    const auto cell = [](const Cmp& r) {
+        return !r.has ? std::string("-") : r.same ? std::string("the same") : r.ok ? "as designed (" + r.note + ")" :
+               "NOT THE SAME (" + r.note + ")";
+    };
+    int bad = 0;
+    std::printf("%9s %11s   %-40s %s\n", "boundary", "bytes", "chunks of 8192: the longer run against four",
+                "the cuts against the run (information)");
+    for (int64_t b : bounds) {
+        const Cmp wr = compare(b, wide.slot[b], four.slot[b]), cr = compare(b, run.slot[b], cut.slot[b]);
+        const bool four_end = b % W == 0;   // (four segments' runs end there; the last boundary is a point of both)
+        std::printf("%9lld %11zu   %-40s %s\n", (long long) b, cut.slot[b].size(),
+                    ((four_end ? "at four's end: " : "at a point of four's: ") + cell(wr)).c_str(),
+                    cr.has ? (cr.ok ? (cr.same ? "the same" : "the same but the drafter's rings") : "another rounding")
+                           : "-");
+        if (!wr.ok) ++bad;
+    }
+    const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    const auto far = [](const std::vector<float>& a, const std::vector<float>& b) {   // the largest absolute difference
+        double x = 0.0;
+        if (a.size() != b.size()) return 1.0e30;
+        for (size_t i = 0; i < a.size(); ++i) x = std::max(x, (double) std::fabs(a[i] - b[i]));
+        return x;
+    };
+    std::printf("the prompt took %.0f ms with cuts, %.0f ms in runs (the prompt's chunks; again %.0f ms), %.0f ms in runs "
+                "of chunks of 8192, %.0f ms in four segments\n", cut.ms, run.ms, again.ms, wide.ms, four.ms);
+    std::printf("the prompt's rest after its last boundary rode in the run that reached it, chunked as the call a replay "
+                "makes of it, in %d of %d reads%s\n", rode, reads_run,
+                rode ? "" : ": the model reads so short a call in windows, so the rest is a piece of its own");
+    const bool grid = same(wide.last, four.last);
+    std::printf("the prompt's last-row logits, the read in runs of two lengths with the same chunks of 8192: %s; %d greedy "
+                "tokens %s\n", grid ? "the same bit for bit" : "DIFFER", n, wide.toks == four.toks ? "the same" : "DIFFER");
+    if (!grid || wide.toks != four.toks) ++bad;
+    const bool repeat = same(again.last, run.last);
+    std::printf("a cold read twice (the read in runs, then again): the logits %s; %d greedy tokens %s\n",
+                repeat ? "the same bit for bit" : "DIFFER", n, again.toks == run.toks ? "the same" : "DIFFER");
+    if (!repeat || again.toks != run.toks) ++bad;   // (without this no bit-for-bit comparison above means anything)
+    // a saved state loaded, the rest of a prompt read in one call: as a replay reads it
+    const auto load = [&](const std::vector<uint8_t>& slot, int64_t b, int64_t of, std::vector<float>& l,
+                         std::vector<int>& t) -> bool {
+        m.reset();
+        return m.slot_load(slot.data(), slot.size(), b, err) && m.feed_mark(ids.data() + b, (int) (of - b), 1, 1, err) &&
+               m.logits(l) && greedy(t);
+    };
+    // the replay's own case: the state a read saved at the last boundary inside a prompt (where a run or the rest
+    // ended: as it stood), loaded, the rest read in one call - the cold read's logits, or not
+    int cases = 0;
+    const auto replay_case = [&](const Read& rd, int64_t of, const char* what) -> bool {
+        const int64_t b = (of - 1) / S * S;
+        std::vector<float> l;
+        std::vector<int> t;
+        std::vector<std::vector<float>> trace;
+        std::vector<uint8_t> end;
+        m.reset();
+        if (!(m.slot_load(rd.slot.at(b).data(), rd.slot.at(b).size(), b, err) &&
+              m.feed_mark(ids.data() + b, (int) (of - b), 1, 1, err))) {
+            fail(what);
+            return false;
+        }
+        m.slot_unhold();   // (as the cold read's was taken: before a token is generated)
+        if (m.slot_save(end, err) == 0) {
+            fail(what);
+            return false;
+        }
+        if (!m.logits(l) || !greedy(t, &trace)) {
+            fail(what);
+            return false;
+        }
+        const bool ok = same(l, rd.last);
+        const int64_t swaps = m.stats().swaps - rd.swaps;   // (from the one read's start to the other's end)
+        std::printf("%s: %d tokens, the last boundary %lld, the rest %lld tokens: the state as it stood loaded, the rest "
+                    "read in one call: the logits %s (up to %.3g); %d greedy tokens %s\n", what, (int) of, (long long) b,
+                    (long long) (of - b), ok ? "the cold read's, bit for bit" : "DIFFER", far(l, rd.last), n,
+                    t == rd.toks ? "the same" : "DIFFER");
+        ++cases;
+        // the state right after the read against the cold read's: the same bytes, or only the drafter's rings apart
+        const Cmp c = compare(of, rd.end, end);
+        std::printf("    the state after the read against the cold read's, byte for byte: %s; the expert cache moved %lld "
+                    "time%s between the two reads\n", cell(c).c_str(), (long long) swaps, swaps == 1 ? "" : "s");
+        if (!c.ok || !c.has) ++bad;
+        if (t != rd.toks) {
+            int k0 = 0;
+            while (k0 < n && t[k0] == rd.toks[k0]) ++k0;
+            std::string d;
+            for (int k = 0; k < n && k <= std::min(n - 1, k0 + 2); ++k)
+                d += (k ? ", " : "") + std::to_string(far(rd.trace[(size_t) k], trace[(size_t) k]));
+            std::printf("    the tokens part at greedy step %d of %d; the logits' largest differences there, step by step "
+                        "and two past: %s\n", k0 + 1, n, d.c_str());
+        }
+        if (!ok || t != rd.toks) ++bad;
+        return true;
+    };
+    {   // a point against a run's end at the same boundary, the same chunks
+        const int64_t b = W;   // (the four segments' first end: saved as it stands; the longer run's point)
+        std::vector<float> lp, le;
+        std::vector<int> tp, te;
+        if (!load(wide.slot.at(b), b, N, lp, tp)) return fail("a load of the longer run's point");
+        if (!load(four.slot.at(b), b, N, le, te)) return fail("a load of the four segments' end");
+        const bool ok = same(lp, le);
+        std::printf("boundary %9lld, chunks of 8192: the longer run's point and the four segments' end loaded, the rest "
+                    "read in one call: %s\n", (long long) b, ok ? "read alike, bit for bit" : "READ DIFFERENTLY");
+        if (!ok) ++bad;
+    }
+    {   // the replay's own case: the run's state at the last boundary
+        if (!replay_case(run, N, "the run (the prompt's chunks)")) return 1;
+        if (!replay_case(again, N, "the run, read a second time")) return 1;
+        if (!replay_case(other, N2, "the run, a prompt that ends inside a segment")) return 1;
+    }
+    for (int64_t b : {bounds.front(), bounds[bounds.size() / 2]}) {   // (an earlier boundary: a point of the run's)
+        std::vector<float> lr, lc;
+        std::vector<int> tr, tc;
+        if (!load(run.slot.at(b), b, N, lr, tr)) return fail("a load of the run's point at an earlier boundary");
+        if (!load(cut.slot.at(b), b, N, lc, tc)) return fail("a load of the cuts' state at an earlier boundary");
+        const double xr = far(lr, run.last), xc = far(lc, cut.last);
+        const bool standout = !(xr <= 10.0 * xc + 1e-3) || (tr != run.toks && tc == cut.toks);
+        std::printf("boundary %9lld, earlier: the run's point loaded, the rest read in one call: its logits are up to "
+                    "%.3g from the cold read's (%d greedy tokens %s); the cuts' state from there, the same rest: up to "
+                    "%.3g (%s)%s\n", (long long) b, xr, n, tr == run.toks ? "the same" : "differ", xc,
+                    tc == cut.toks ? "the same" : "differ", standout ? "  - THE POINT'S STATE STANDS OUT" : "");
+        if (standout) ++bad;
+    }
+    std::printf("points check: %zu boundaries at every %lld tokens, runs of %lld, %d replay cases: %s\n", bounds.size(),
+                (long long) S, (long long) R, cases, bad ? "NOT what it must be" :
+                "the replay's own case reads to the cold read's logits and state, a point is what a run's end saves, a "
+                "point is a consistent state, and a cold read repeats itself");
+    return bad ? 1 : 0;
+}
 // --marks-check (tests): the --ids prompt with restore points at every whole chunk short of its end, read as the server
 // reads such a prompt - in one call that keeps them on the way (feed_marks) - and as it stopped at each before (feed()
 // up to it, mark() there, feed_mark() of the rest).  With the points on the chunks' bounds both reads take the same
@@ -3841,7 +4499,119 @@ std::string shipped_profile(const char* argv0) {
 
 }  // namespace
 
+
+// Fail-closed AMD GPU power-cap guard (--powercap 210W / MAYA_POWERCAP_W=210).
+// On Linux, verifies every AMD GPU (vendor 0x1002) under /sys/class/drm/card*/device/hwmon/hwmon*/power1_cap
+// has a readable cap <= max_w watts; refuses to start otherwise.
+static int parse_powercap_w(const char* s) {
+    if (s == nullptr || s[0] == '\0') return 0;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s || v <= 0) return -1;
+    if (*end == 'w' || *end == 'W') ++end;
+    if (*end != '\0') return -1;
+    return (int) v;
+}
+
+// ROCm 10.2 suspends an idle R9700 within seconds, and a suspended (or resuming) card returns EBUSY on
+// hwmon/power1_cap - an engine that starts after the launcher's wake could therefore FATAL on a card that was merely
+// asleep.  HIP's runtime init on a device forces a runtime-PM resume and waits for it; a card's ordinal is not its
+// /sys/class/drm name, so every visible device is woken.  Best effort: a host without one leaves the read to fail closed.
+static void powercap_wake_cards() {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return;
+    int cur = 0;
+    if (cudaGetDevice(&cur) != cudaSuccess) cur = 0;
+    for (int i = 0; i < n; ++i) {
+        if (cudaSetDevice(i) != cudaSuccess) continue;
+        cudaFree(nullptr);   // (the call that makes the device's runtime init complete, and its resume with it)
+    }
+    cudaSetDevice(cur);
+}
+
+// power1_cap, retried: a sleeping card's EBUSY clears once the device is awake, so each failed read wakes the cards
+// and waits 100 ms, up to 100 attempts (10 s); only then does the caller's fail-closed FATAL fire.
+static bool read_powercap_w(const std::filesystem::path& cap_path, unsigned long long& uw) {
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        if (attempt) {
+            powercap_wake_cards();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        std::ifstream cf(cap_path);
+        uw = 0;
+        if (cf >> uw && uw != 0) return true;
+    }
+    return false;
+}
+
+static bool verify_powercap_w(int max_w, std::string& err) {
+    if (max_w <= 0) return true;
+#if defined(__linux__)
+    namespace fs = std::filesystem;
+    const unsigned long long limit_uw = (unsigned long long) max_w * 1000000ULL;
+    int checked = 0;
+    unsigned long long max_seen = 0;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator("/sys/class/drm", ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("card", 0) != 0 || name.find('-') != std::string::npos) continue;
+        const fs::path dev = entry.path() / "device";
+        std::ifstream vf(dev / "vendor");
+        std::string vendor;
+        if (!vf || !(vf >> vendor)) continue;
+        for (char& c : vendor) c = (char) std::tolower((unsigned char) c);
+        if (vendor != "0x1002") continue;
+        fs::path cap_path;
+        for (const auto& hw : fs::directory_iterator(dev / "hwmon", ec)) {
+            const fs::path cp = hw.path() / "power1_cap";
+            if (fs::exists(cp, ec)) { cap_path = cp; break; }
+        }
+        if (cap_path.empty()) {
+            err = "FATAL: " + name + " has no readable hwmon power1_cap (mandatory --powercap " + std::to_string(max_w) + "W)";
+            return false;
+        }
+        unsigned long long uw = 0;
+        if (!read_powercap_w(cap_path, uw)) {
+            err = "FATAL: " + name + " failed reading " + cap_path.string();
+            return false;
+        }
+        if (uw > limit_uw) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "FATAL: %s power1_cap=%.1fW exceeds mandatory --powercap %dW — refusing to start",
+                          name.c_str(), (double) uw / 1e6, max_w);
+            err = buf;
+            return false;
+        }
+        ++checked;
+        if (uw > max_seen) max_seen = uw;
+    }
+    if (checked == 0) {
+        err = "FATAL: no AMD GPUs found under /sys/class/drm to verify mandatory --powercap " + std::to_string(max_w) + "W";
+        return false;
+    }
+    std::fprintf(stderr, "ds4: powercap check OK: %d AMD GPU(s) <= %dW (max %.1fW)\n", checked, max_w, (double) max_seen / 1e6);
+    return true;
+#else
+    err = "FATAL: --powercap verification is only supported on Linux";
+    return false;
+#endif
+}
+
 int main(int argc, char** argv) {
+    // One-flag profile: all replay dependencies are set before the
+    // model is created, so prompt-skip and placement settings apply at load.
+    if (std::getenv("DS4_KV_REPLAY_PROD") != nullptr) {
+        setenv("DS4_KV_REPLAY", "1", 1);
+        setenv("DS4_CHUNK_EXACT", "1", 1);
+        setenv("DS4_CACHE_FREEZE", "1", 1);
+        setenv("DS4_FORCE_CHUNKS", "1", 1);
+        setenv("DS4_CACHE_STATIC", "1", 1);
+        setenv("DS4_NO_BASE_REUSE", "1", 1);
+        setenv("MAYA_DS4_PROMPT_SKIP", "0", 1);
+        setenv("DS4_KV_HIDDEN", "1", 1);
+        if (std::getenv("DS4_KV_STATE_GB") == nullptr) setenv("DS4_KV_STATE_GB", "8", 1);
+        if (std::getenv("DS4_KV_STATS_FILE") == nullptr) setenv("DS4_KV_STATS_FILE", "/tmp/ds4-kv-replay-stats", 1);
+    }
     maya::platform::env_aliases();   // (MAYA_* settings under their older names too)
 #if defined(__linux__)
     // the kernel's NUMA balancing (kernel.numa_balancing=1) scans memory whose policy migrates on fault: every thread
@@ -3880,7 +4650,15 @@ int main(int argc, char** argv) {
     }
 #endif
     maya::ds4::Options o;
-    std::string ids_s, dump, eos = "1", ppl;
+    int powercap_w = 0;
+    if (const char* epc = std::getenv("MAYA_POWERCAP_W"); epc != nullptr && epc[0] != '\0') {
+        powercap_w = parse_powercap_w(epc);
+        if (powercap_w <= 0) {
+            std::fprintf(stderr, "ds4: invalid MAYA_POWERCAP_W=%s\n", epc);
+            return 1;
+        }
+    }
+    std::string ids_s, dump, eos = "1", ppl, kvtest;
     int n = 0, window = 16, suffix_draft = 3;
     bool spec = true;
     bool dspark_on_asked = false;   // (--dspark on given: a pack without drafter blocks is then told)
@@ -3888,7 +4666,7 @@ int main(int argc, char** argv) {
     unsigned long long cli_seed = 1;
     int part_port = 0;
     bool mixed_plan = false;   // (--mixed-plan: the front's layer count for this GPU, printed; nothing loaded)
-    bool serve_mode = false, multi_check = false, parts_check = false, marks_check = false, describe = false, dspark_set = false;
+    bool serve_mode = false, multi_check = false, parts_check = false, marks_check = false, points_check = false, describe = false, dspark_set = false;
     std::string prof_run, prof_out, spec_eval_path;
     int sampler_n = 0;
     std::string images, enc_rgb, enc_out;
@@ -3920,6 +4698,14 @@ int main(int argc, char** argv) {
             for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
         } else if (a == "--max-context") o.max_context = std::atoll(val("--max-context").c_str());
         else if (a == "--reserve-mib") o.reserve_mib = std::atoll(val("--reserve-mib").c_str()), o.reserve_given = true;
+        else if (a == "--powercap") {
+            const std::string v = val("--powercap");
+            powercap_w = parse_powercap_w(v.c_str());
+            if (powercap_w <= 0) {
+                std::fprintf(stderr, "ds4: invalid --powercap %s (expected e.g. 210W)\n", v.c_str());
+                return 1;
+            }
+        }
         else if (a == "--vram-experts") o.vram_experts = std::atof(val("--vram-experts").c_str());
         else if (a == "--cpu-threads") o.cpu_threads = std::atoi(val("--cpu-threads").c_str());
         else if (a == "--expert-profile") o.profile = val("--expert-profile");
@@ -3989,6 +4775,7 @@ int main(int argc, char** argv) {
         else if (a == "--window") window = std::max(1, std::atoi(val("--window").c_str()));   // (> 16: the chunked prompt path)
         else if (a == "--dump-logits") dump = val("--dump-logits");
         else if (a == "--ppl") ppl = val("--ppl");
+        else if (a == "--kv-replay-test") kvtest = val("--kv-replay-test");
         else if (a == "--ablate") o.ablate = val("--ablate");
         else if (a == "--ablate-layer") o.ablate_layer = (int) num("--ablate-layer", 1, 4096, true);
         else if (a == "--ablate-scale") o.ablate_scale = (float) num("--ablate-scale", 1e-6, 1e6, false);
@@ -4009,6 +4796,7 @@ int main(int argc, char** argv) {
         else if (a == "--multi-check") multi_check = true;   // (tests: --parallel's rows against each alone)
         else if (a == "--parts-check") parts_check = true;   // (tests: a prompt in parts against one call)
         else if (a == "--marks-check") marks_check = true;   // (tests: restore points kept in one read, or stopping at each)
+        else if (a == "--points-check") points_check = true;   // (tests: a read in runs saves what a cut's read does)
         else if (a == "--pack-info") describe = true;
         else if (a == "--profile-run") prof_run = val("--profile-run");
         else if (a == "--profile-out") prof_out = val("--profile-out");
@@ -4035,6 +4823,10 @@ int main(int argc, char** argv) {
     }
     if (marks_check && ids_s.empty()) {
         std::fprintf(stderr, "--marks-check needs --ids (a prompt of two chunks or more)\n");
+        return 2;
+    }
+    if (points_check && ids_s.empty()) {
+        std::fprintf(stderr, "--points-check needs --ids (a prompt past three boundaries of the step)\n");
         return 2;
     }
     if (parts_check && ids_s.empty()) {
@@ -4065,7 +4857,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "maya-ds4: --remote-part runs one conversation: --parallel %d is not covered\n", o.seqs);
         return 2;
     }
-    if (o.pack.empty() || (!serve_mode && part_port == 0 && ids_s.empty() && enc_rgb.empty() && ppl.empty() && prof_run.empty() &&
+    if (powercap_w > 0) {
+        std::string pc_err;
+        if (!verify_powercap_w(powercap_w, pc_err)) {
+            std::fprintf(stderr, "ds4: %s\n", pc_err.c_str());
+            return 1;
+        }
+    }
+    if (o.pack.empty() || (!serve_mode && part_port == 0 && ids_s.empty() && enc_rgb.empty() && ppl.empty() && kvtest.empty() && prof_run.empty() &&
                            spec_eval_path.empty())) {
         usage();
         return 2;
@@ -4162,6 +4961,221 @@ int main(int argc, char** argv) {
     if (multi_check) return check_multi(m, parse_ids(ids_s), std::max(2, n));
     if (parts_check) return check_parts(m, parse_ids(ids_s), std::max(2, n));
     if (marks_check) return check_marks(m, parse_ids(ids_s), std::max(2, n));
+    if (points_check) return check_points(m, parse_ids(ids_s), std::max(2, n));
+    if (!kvtest.empty()) {   // same-shape A/B/C replay test
+        std::ifstream in(kvtest);
+        std::string line;
+        if (!std::getline(in, line)) { std::fprintf(stderr, "kv-replay-test: empty file\n"); return 1; }
+        const std::vector<int> ids = parse_ids(line);
+        if (ids.size() < 16) { std::fprintf(stderr, "kv-replay-test: need at least 16 ids\n"); return 1; }
+        std::string line2;
+        std::vector<int> ids2;
+        if (std::getline(in, line2)) ids2 = parse_ids(line2);
+        if (std::getenv("DS4_CACHE_FREEZE")) m.cache_freeze();
+        const int split = (int) ids.size() - 8;
+        if (std::getenv("DS4_KV_SLOT_TEST")) {
+            std::string se;
+            m.reset();
+            if (!m.feed(ids.data(), (int) ids.size(), (int) ids.size(), se)) return 1;
+            std::vector<float> cold;
+            if (!m.logits(cold)) return 1;
+            m.reset();
+            if (!m.feed(ids.data(), split, 0, se)) return 1;
+            std::vector<uint8_t> slot;
+            if (m.slot_save(slot, se) == 0) { std::fprintf(stderr, "slot test save: %s\n", se.c_str()); return 1; }
+            m.reset();
+            if (!m.slot_load(slot.data(), slot.size(), split, se)) { std::fprintf(stderr, "slot test load: %s\n", se.c_str()); return 1; }
+            if (!m.feed(ids.data() + split, (int) ids.size() - split, (int) ids.size() - split, se)) return 1;
+            std::vector<float> rep;
+            if (!m.logits(rep)) return 1;
+            const size_t V = (size_t) m.vocab(), rows = (size_t) ids.size() - split;
+            size_t mism = 0;
+            double mx = 0.0;
+            for (size_t r = 0; r < rows; ++r) {
+                const float* a = cold.data() + (size_t) (split + r) * V;
+                const float* b = rep.data() + r * V;
+                for (size_t v = 0; v < V; ++v) mx = std::max(mx, (double) std::fabs(a[v] - b[v]));
+                if (std::max_element(a, a + V) - a != std::max_element(b, b + V) - b) ++mism;
+            }
+            std::printf("slot test: split=%d max_abs=%.6g token_mismatch=%zu\n", split, mx, mism);
+            return mism == 0 ? 0 : 1;
+        }
+        const int nsuf = (int) ids.size() - split;
+        std::string e;
+        if (std::getenv("DS4_KV_CROSS") && ids2.size() == ids.size()) {
+            std::vector<float> base2;
+            double tc = now_ms();
+            m.reset();
+            if (!m.feed(ids2.data(), split, 0, e) ||
+                !m.feed(ids2.data() + split, nsuf, nsuf, e) || !m.logits(base2)) {
+                std::fprintf(stderr, "kv-replay-test cross base: %s\n", e.c_str());
+                return 1;
+            }
+            std::printf("cross base ms=%.1f\n", now_ms() - tc);
+            {
+                std::vector<float> base3;
+                m.reset();
+                if (!m.feed(ids2.data(), split, 0, e) ||
+                    !m.feed(ids2.data() + split, nsuf, nsuf, e) || !m.logits(base3)) return 1;
+                const size_t VV = (size_t) m.vocab();
+                size_t mm = 0;
+                double xx = 0.0;
+                for (size_t r = 0; r < (size_t) nsuf; ++r) {
+                    const float* a = base2.data() + r * VV;
+                    const float* b = base3.data() + r * VV;
+                    for (size_t v = 0; v < VV; ++v) xx = std::max(xx, (double) std::fabs(a[v] - b[v]));
+                    if (std::max_element(a, a + VV) - a != std::max_element(b, b + VV) - b) ++mm;
+                }
+                std::printf("kv-replay-test base repeat: max_abs=%.6g token_mismatch=%zu\n", xx, mm);
+            }
+            if (!std::getenv("DS4_KV_SKIP_FULL")) {
+            std::vector<float> full2;
+            m.reset();
+            if (!m.feed(ids.data(), split, 0, e)) return 1;
+            {
+                std::vector<uint8_t> slot;
+                if (m.slot_save(slot, e) == 0 || !m.slot_load(slot.data(), slot.size(), split, e) ||
+                    !m.feed(ids2.data() + split, nsuf, nsuf, e) || !m.logits(full2)) {
+                    std::fprintf(stderr, "kv-replay-test cross full: %s\n", e.c_str());
+                    return 1;
+                }
+                const size_t VV = (size_t) m.vocab();
+                size_t mm = 0;
+                double xx = 0.0;
+                for (size_t r = 0; r < (size_t) nsuf; ++r) {
+                    const float* a = base2.data() + r * VV;
+                    const float* b = full2.data() + r * VV;
+                    for (size_t v = 0; v < VV; ++v) xx = std::max(xx, (double) std::fabs(a[v] - b[v]));
+                    if (std::max_element(a, a + VV) - a != std::max_element(b, b + VV) - b) ++mm;
+                }
+                std::printf("kv-replay-test cross full-state: max_abs=%.6g token_mismatch=%zu\n", xx, mm);
+            }
+            }
+            double tr = now_ms();
+            m.reset();
+            if (!m.feed(ids.data(), split, 0, e)) {
+                std::fprintf(stderr, "kv-replay-test cross source: %s\n", e.c_str());
+                return 1;
+            }
+            maya::ds4::KvBlockState st;
+            if (!m.capture_block_state(0, (uint32_t) split, st, e) ||
+                !m.exec_from_block(st, ids2.data() + split, nsuf, nsuf, e) || !m.logits(base2)) {
+                std::fprintf(stderr, "kv-replay-test cross replay: %s\n", e.c_str());
+                return 1;
+            }
+            std::printf("cross block replay incl. capture ms=%.1f\n", now_ms() - tr);
+            m.reset();
+            if (!m.feed(ids2.data(), split, 0, e) ||
+                !m.feed(ids2.data() + split, nsuf, nsuf, e)) {
+                std::fprintf(stderr, "kv-replay-test cross cold: %s\n", e.c_str());
+                return 1;
+            }
+            std::vector<float> cold2;
+            if (!m.logits(cold2)) return 1;
+            const size_t V = (size_t) m.vocab();
+            size_t mism = 0;
+            double mx = 0.0;
+            for (size_t r = 0; r < (size_t) nsuf; ++r) {
+                const float* a = base2.data() + r * V;
+                const float* b = cold2.data() + r * V;
+                for (size_t v = 0; v < V; ++v) mx = std::max(mx, (double) std::fabs(a[v] - b[v]));
+                if (std::max_element(a, a + V) - a != std::max_element(b, b + V) - b) ++mism;
+            }
+            std::printf("kv-replay-test cross: rows=%d max_abs=%.6g token_mismatch=%zu\n", nsuf, mx, mism);
+            return mism == 0 ? 0 : 1;
+        }
+        if (std::getenv("DS4_KV_STATE_DUMP")) {
+            m.reset();
+            if (!m.feed(ids.data(), split, 0, e)) return 1;
+            std::printf("state before: %s\n", m.debug_state().c_str());
+            std::vector<uint8_t> slot;
+            if (m.slot_save(slot, e) == 0 || !m.slot_load(slot.data(), slot.size(), split, e)) return 1;
+            std::printf("state after:  %s\n", m.debug_state().c_str());
+            return 0;
+        }
+        if (std::getenv("DS4_KV_ROUNDTRIP")) {
+            m.reset();
+            if (!m.feed(ids.data(), split, 0, e)) return 1;
+            std::vector<uint8_t> a, b;
+            if (m.slot_save(a, e) == 0 || !m.slot_load(a.data(), a.size(), split, e) || m.slot_save(b, e) == 0) return 1;
+            const size_t n = std::min(a.size(), b.size());
+            size_t diff = 0;
+            for (size_t i = 0; i < n; ++i) if (a[i] != b[i]) ++diff;
+            std::printf("kv-replay-test roundtrip: bytes=%zu/%zu diff=%zu\n", a.size(), b.size(), diff);
+            return (a.size() == b.size() && diff == 0) ? 0 : 1;
+        }
+        auto base_run = [&](bool save, bool full, bool block, std::vector<float>& lg) -> bool {
+            m.reset();
+            if (!m.feed(ids.data(), split, 0, e)) return false;
+            if (full) {
+                std::vector<uint8_t> slot;
+                if (m.slot_save(slot, e) == 0 || !m.slot_load(slot.data(), slot.size(), split, e)) return false;
+            } else if (block) {
+                maya::ds4::KvBlockState st;
+                if (!m.capture_block_state(0, (uint32_t) split, st, e)) return false;
+                if (!m.exec_from_block(st, ids.data() + split, nsuf, nsuf, e)) return false;
+                return m.logits(lg);
+            }
+            if (!m.feed(ids.data() + split, nsuf, nsuf, e)) return false;
+            return m.logits(lg);
+        };
+        std::vector<float> a;
+        if (!base_run(false, false, false, a)) { std::fprintf(stderr, "kv-replay-test A: %s\n", e.c_str()); return 1; }
+        const size_t V = (size_t) m.vocab();
+        const size_t rows = (size_t) nsuf;
+        auto cmp = [&](const char* tag, const std::vector<float>& b) -> int {
+            double mx = 0.0;
+            size_t mism = 0;
+            for (size_t r = 0; r < rows; ++r) {
+                const float* x = a.data() + r * V;
+                const float* y = b.data() + r * V;
+                for (size_t v = 0; v < V; ++v) mx = std::max(mx, (double) std::fabs(x[v] - y[v]));
+                if (std::max_element(x, x + V) - x != std::max_element(y, y + V) - y) ++mism;
+            }
+            std::printf("%s: rows=%zu max_abs=%.6g token_mismatch=%zu\n", tag, rows, mx, mism);
+            return mism == 0 ? 0 : 1;
+        };
+        if (std::getenv("DS4_KV_TWICE")) {
+            std::vector<float> x, y;
+            if (!base_run(false, false, false, x) || !base_run(false, false, false, y)) return 1;
+            std::printf("twice done\n");
+            return 0;
+        }
+        if (const char* sn = std::getenv("DS4_KV_STATS_N")) {
+            const int N = std::max(1, std::atoi(sn));
+            for (int it = 0; it < N; ++it) {
+                std::vector<float> x, y;
+                if (!base_run(false, false, false, x) || !base_run(false, false, true, y)) return 1;
+                const size_t V2 = (size_t) m.vocab();
+                std::printf("stats %d cold", it);
+                for (size_t r = 0; r < (size_t) nsuf; ++r)
+                    std::printf(" %ld", (long) (std::max_element(x.data() + r * V2, x.data() + (r + 1) * V2) - (x.data() + r * V2)));
+                std::printf(" replay");
+                for (size_t r = 0; r < (size_t) nsuf; ++r)
+                    std::printf(" %ld", (long) (std::max_element(y.data() + r * V2, y.data() + (r + 1) * V2) - (y.data() + r * V2)));
+                std::printf("\n");
+            }
+            return 0;
+        }
+        int bad = 0;
+        std::vector<float> a2, b, c;
+        double t0 = now_ms();
+        if (!base_run(false, false, false, a)) return 1;
+        std::printf("A base ms=%.1f\n", now_ms() - t0);
+        t0 = now_ms();
+        if (!base_run(false, false, false, a2)) return 1;
+        std::printf("A repeat ms=%.1f\n", now_ms() - t0);
+        bad |= cmp("split repeat", a2);
+        t0 = now_ms();
+        if (!base_run(false, true, false, b)) { std::fprintf(stderr, "kv-replay-test B: %s\n", e.c_str()); return 1; }
+        std::printf("B full-state ms=%.1f\n", now_ms() - t0);
+        bad |= cmp("full-state", b);
+        t0 = now_ms();
+        if (!base_run(false, false, true, c)) { std::fprintf(stderr, "kv-replay-test C: %s\n", e.c_str()); return 1; }
+        std::printf("C block-state ms=%.1f\n", now_ms() - t0);
+        bad |= cmp("block-state", c);
+        return bad ? 1 : 0;
+    }
     if (!ppl.empty()) {   // --ppl FILE: a line a sequence of ids (BOS + text), each in one forward, tokens 2.. scored
         // DS4_PPL_STEP=1 (MAYA_DS4_PPL_STEP; tests): each sequence through the decode path instead - a token a step
         // (Model::step, a one-token forward, as a decoded token's), so a change to decode alone is scored too (decode's
@@ -4340,7 +5354,7 @@ int main(int argc, char** argv) {
             out.push_back(tok);
             std::printf("%d,", tok);
             std::fflush(stdout);
-            if (lk) lk->sfx.append(tok);
+            if (lk) lk->note_token(tok);
             if (tok == 1 || (int) out.size() >= n) break;
             if (got.empty()) {
                 int off = 0, acc = 0;

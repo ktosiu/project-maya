@@ -5480,9 +5480,10 @@ GLM_SETUP_ENV = ("MAYA_GLM_RESERVE_MB", "MAYA_VRAM_RESERVE_SETUP_MB", "MAYA_GLM_
 # the server's own settings, set in a config by hand (or with --port / --host / --api-key at a setup): every model's
 # setup again keeps them from the config before (#1089: an update's setup turned "model_management": false back on)
 # - where it listens, its API key, the pages it lets in, the MCP servers, the model management, the web page (an
-# API-only server), the idle unload, the loop guard, the output limit fitted to the context
+# API-only server), the metrics and telemetry (off for an API-only server too), the idle unload, the loop guard, the
+# output limit fitted to the context
 SERVER_KEYS = ("host", "port", "api_key", "cors_origins", "mcp_servers", "model_management", "web_ui",
-               "idle_unload_s", "loop_guard", "fit_max_tokens")
+               "metrics", "idle_unload_s", "loop_guard", "fit_max_tokens")
 
 
 def keep_server_settings(cfg: dict, old: dict, a, extra: tuple = ()) -> list:

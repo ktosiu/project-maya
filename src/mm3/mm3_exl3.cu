@@ -18,6 +18,7 @@
 //     split order (deterministic) and runs the output rotation.
 
 #include "mm3_exl3.hpp"
+#include "maya/kernels/lane_xor.hpp"   // RDNA register DPP butterflies & sums
 #include "mm3_env.hpp"
 #include "mm3_gguf.cuh"   // (a GGUF's matrices and experts - fmt kFmtGG: the entry points hand them to mm3_gguf.cu)
 
@@ -232,14 +233,18 @@ __device__ __forceinline__ void had128(float* v, int lane) {
     v[1] = d0 + d1;
     v[2] = s0 - s1;
     v[3] = d0 - d1;
-#pragma unroll
-    for (int m = 1; m < 32; m <<= 1) {
+    auto step = [&]<int M>() {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float o = __shfl_xor_sync(0xffffffffu, v[i], m);
-            v[i] = (lane & m) ? o - v[i] : v[i] + o;
+            const float o = maya_lane_xor<M>(v[i]);
+            v[i] = (lane & M) ? o - v[i] : v[i] + o;
         }
-    }
+    };
+    step.template operator()<1>();
+    step.template operator()<2>();
+    step.template operator()<4>();
+    step.template operator()<8>();
+    step.template operator()<16>();
 #pragma unroll
     for (int i = 0; i < 4; ++i) v[i] *= kHad;
 }
@@ -537,8 +542,8 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
         if (cc < nc) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                acc[cc][h] += __shfl_xor_sync(0xffffffffu, acc[cc][h], 1);
-                acc[cc][h] += __shfl_xor_sync(0xffffffffu, acc[cc][h], 2);
+                acc[cc][h] += maya_lane_xor<1>(acc[cc][h]);
+                acc[cc][h] += maya_lane_xor<2>(acc[cc][h]);
             }
             if (t == 0) {
                 sm.out[cc * kCols + o] = acc[cc][0];
@@ -1031,6 +1036,8 @@ __global__ void win_wait_kernel(const unsigned* p, unsigned v, unsigned long lon
     while (*(volatile const unsigned*) p != v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         __nanosleep(200);
+#elif defined(MAYA_USE_HIP) && !defined(MM3_HIP_NO_SLEEP) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+        __builtin_amdgcn_s_sleep(2);
 #endif
 #if defined(MAYA_USE_HIP)
         t = wall_clock64();
@@ -1597,11 +1604,16 @@ struct __align__(32) WmmaSmem {   // (out, xb and wt at the same offsets for eve
     uint32_t wt[kWarps * 16 * kWtW];
     uint32_t stage[kWarps * 4 * K2];
 };
-#if defined(MAYA_USE_HIP) && defined(__GFX11__)
+#if defined(MAYA_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__))
 #define EXL3_WMMA 1
-typedef _Float16 exl3_h16 __attribute__((ext_vector_type(16)));
 typedef float exl3_f8 __attribute__((ext_vector_type(8)));
-typedef uint32_t exl3_u8 __attribute__((ext_vector_type(8)));
+#if defined(__GFX12__)
+typedef _Float16 exl3_hop __attribute__((ext_vector_type(8)));
+typedef uint32_t exl3_uop __attribute__((ext_vector_type(4)));
+#else
+typedef _Float16 exl3_hop __attribute__((ext_vector_type(16)));
+typedef uint32_t exl3_uop __attribute__((ext_vector_type(8)));
+#endif
 #endif
 
 // block_gemv for nc <= NR activations (warp w loads activations w, w + 8, ..: in[j] the one at w + 8 j):
@@ -1649,19 +1661,36 @@ __device__ void block_gemm_w(const uint32_t* __restrict__ tr, int ld, int tc0, i
             wt[(g + 8) * 9 + t] = f[2];
             wt[(g + 8) * 9 + 4 + t] = f[3];
             __syncwarp();
-            exl3_u8 aw;
+#if defined(__GFX12__)
+            const int hi = lane >> 4;
+            exl3_uop aw;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) aw[i] = wt[m * 9 + hi * 4 + i];
+            __syncwarp();   // (wt: the next slice's)
+            const exl3_hop a = __builtin_bit_cast(exl3_hop, aw);
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {
+                const uint32_t* xr = reinterpret_cast<const uint32_t*>(xq + (b * 16 + m) * kXS + s * 16) + hi * 4;
+                exl3_uop bw;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) bw[i] = xr[i];
+                c[b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, __builtin_bit_cast(exl3_hop, bw), c[b]);
+            }
+#else
+            exl3_uop aw;
 #pragma unroll
             for (int i = 0; i < 8; ++i) aw[i] = wt[m * 9 + i];
             __syncwarp();   // (wt: the next slice's)
-            const exl3_h16 a = __builtin_bit_cast(exl3_h16, aw);
+            const exl3_hop a = __builtin_bit_cast(exl3_hop, aw);
 #pragma unroll
             for (int b = 0; b < NB; ++b) {   // (activations past nc: whatever xb holds - their outputs are not written)
                 const uint32_t* xr = reinterpret_cast<const uint32_t*>(xq + (b * 16 + m) * kXS + s * 16);
-                exl3_u8 bw;
+                exl3_uop bw;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) bw[i] = xr[i];
-                c[b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, __builtin_bit_cast(exl3_h16, bw), c[b]);
+                c[b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, __builtin_bit_cast(exl3_hop, bw), c[b]);
             }
+#endif
         }
 #pragma unroll
         for (int s = 0; s < 8; ++s)
@@ -1672,7 +1701,12 @@ __device__ void block_gemm_w(const uint32_t* __restrict__ tr, int ld, int tc0, i
     for (int b = 0; b < NB; ++b)
         if (b * 16 + m < nc)
 #pragma unroll
-            for (int i = 0; i < 8; ++i) sm.out[(b * 16 + m) * kCols + warp * 16 + 2 * i + (lane >> 4)] = c[b][i];
+            for (int i = 0; i < 8; ++i)
+#if defined(__GFX12__)
+                sm.out[(b * 16 + m) * kCols + warp * 16 + 8 * (lane >> 4) + i] = c[b][i];
+#else
+                sm.out[(b * 16 + m) * kCols + warp * 16 + 2 * i + (lane >> 4)] = c[b][i];
+#endif
     __syncthreads();
 #elif defined(EXL3_WM70)
     // Volta / Turing: the same through nvcuda::wmma - A the warp's decoded tile from wt (row-major, output m's 16
@@ -2454,7 +2488,7 @@ static bool wmma_now() {
     if (off || dev < 0 || dev >= 64) return false;
     if (known[dev] == 0) {
         cudaDeviceProp p{};
-        known[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0
+        known[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || std::strncmp(p.gcnArchName, "gfx12", 5) == 0)
                          ? 2 : 1;
     }
     return known[dev] == 2;

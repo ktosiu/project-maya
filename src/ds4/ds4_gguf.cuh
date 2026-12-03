@@ -86,6 +86,22 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre);
 /// The int8 rounding mv gives a kFmtQ8_0 job's one F32 input of k values (DS4_Q8_BATCH: its batched launch's, else the
 /// per-job one's) - what the HC fuse check compares hc_split_pre_norm's against.
 void q8_round(const float* x, int k, int8_t* q, float* d, cudaStream_t s);
+
+/// (DS4_HEAD_SHARD) the block of output rows one top-k launch's block takes, and the candidates it keeps a block: the
+/// per-block top-k epilogue writes kTopkCand slots a tile, the first `kk` of them valid (descending value, ties to the
+/// lower row).  The shard's row slice is a whole number of these tiles (its last one short).
+constexpr int kTopkTile = 512;
+constexpr int kTopkCand = 64;
+
+/// A kFmtQ8_0 matrix's GEMV for ONE activation with a fused blockwise top-k epilogue: no n-value logits buffer is
+/// written.  xq / xd are the activation rounded by q8_round (k int8 and k / 32 scales), kk <= kTopkCand candidates a
+/// block, v0 the matrix's first vocabulary row (the indices written are v0 + the row).  For each tile of kTopkTile
+/// rows: a block's warps run q8_mv_rows4_kernel's sums (the same q8_words_a / dp4a / fmaf and warp_sum order - the
+/// same bits as mv), then the block keeps its kk largest (value, global row) pairs in shared memory, sorted
+/// descending (ties: the lower row).  out_val / out_idx are kTopkCand slots a tile, the first kk valid.  false: not a
+/// Q8_0 matrix this kernel covers (nothing launched).
+bool mv_topk(const x3::Mat& m, const int8_t* xq, const float* xd, int kk, int v0, float* out_val, int* out_idx,
+             cudaStream_t s);
 /// The columns [c0, c0 + nc) of such a matrix: its rows c0 .. c0 + nc - 1, a contiguous range.
 x3::Mat view(const x3::Mat& m, int c0, int nc);
 /// x3::reconstruct_rows' layout from a BF16 or Q8_0 matrix: dst[r][c] = W[c][r] (n rows of k values), F16 or BF16
@@ -94,9 +110,9 @@ void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s);
 
 /// x3::moe_gate_up / moe_down / win_experts / set_gate_up / set_down for a GGUF's experts (lay.fmt == kFmtMXFP4; the
 /// roles' types in lay.gg_type, see expert_type).
-void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s);
+void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s, const PreQ8* pre = nullptr);
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
-bool win_experts(const x3::WinArgs& a, cudaStream_t s);
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, const PreQ8* pre = nullptr);
 void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
                  cudaStream_t s, const uint16_t* x16 = nullptr);   // (x16: x's rows_f16, ldx apart - the low-bit tiles read it)
 void set_down(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s);

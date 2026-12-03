@@ -1,0 +1,3182 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Metrics · Maya</title>
+<style>
+/* Project Maya - the Metrics page.  Same tokens as serve/web/tokens.css and the same card language as
+   serve/web/monitor.css: Outfit, the violet accent, fill-not-outline cards, 16 px radii, 4 pt spacing.
+   Unlike Maya's own pages this one is a wall-sized telemetry board: the card grid steps 2 -> 3 -> 4
+   columns, the root size is fluid, and one card can fill the viewport (click its title, Esc returns). */
+@font-face {
+  font-family: "Outfit";
+  src: url("/fonts/outfit-latin-wght.woff2") format("woff2-variations");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root {
+  /* type (app.css / tokens.css) */
+  --st-font: "Outfit", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --st-font-mono: ui-monospace, "SF Mono", "Cascadia Code", Consolas, "Liberation Mono", monospace;
+
+  /* shape */
+  --st-r-xs: 6px; --st-r-sm: 8px; --st-r-row: 10px; --st-r-md: 12px;
+  --st-r-lg: 16px; --st-r-xl: 20px; --st-r-box: 28px; --st-r-pill: 9999px;
+
+  /* spacing */
+  --st-s-1: 4px; --st-s-2: 8px; --st-s-3: 12px; --st-s-4: 16px;
+  --st-s-5: 20px; --st-s-6: 24px; --st-s-8: 32px; --st-s-10: 40px;
+
+  /* motion */
+  --st-ease: cubic-bezier(.2,.7,.2,1); --st-dur: 160ms;
+
+  /* colour - dark (tokens.css) */
+  --st-bg: #19191d;
+  --st-surface: #222227;
+  --st-card: #222227;
+  --st-inset: #1b1b20;
+  --st-surface-2: #2a2a30;
+  --st-surface-3: #34343b;
+  --st-fill: #2a2a30;
+  --st-fill-hover: #34343b;
+  --st-line: #2e2e35;
+  --st-line-strong: #3d3d46;
+  --st-hair: #2e2e35;
+  --st-open: rgba(255,255,255,.08);
+  --st-ink: #ececf1;
+  --st-ink-soft: #c9c9d3;
+  --st-ink-muted: #9d9daa;
+
+  --st-accent: #8b7cff;
+  --st-accent-hover: #9d90ff;
+  --st-accent-ink: #0b0c18;
+  --st-accent-text: #b4aaff;
+  --st-accent-tint: rgba(139,124,255,.14);
+  --st-focus: #a397ff;
+  --st-seg-on: #3a3550;
+  --st-seg-shadow: none;
+
+  --st-info: #38bdf8;   --st-info-tint: rgba(56,189,248,.13);   --st-info-text: #7dd3fc;
+  --st-ok: #34d399;     --st-ok-tint: rgba(52,211,153,.13);     --st-ok-text: #6ee7b7;
+  --st-warn: #fbbf24;   --st-warn-tint: rgba(251,191,36,.13);   --st-warn-text: #fcd34d;
+  --st-danger: #fb7185; --st-danger-tint: rgba(251,113,133,.13); --st-danger-text: #fda4af;
+
+  --st-shadow-pop: 0 0 0 1px #3d3d46, 0 12px 32px rgba(0,0,0,.45);
+  --st-shadow-soft: 0 0 0 1px #34343b, 0 4px 14px rgba(0,0,0,.16);
+  --st-glass-bar: rgba(25,25,29,.74);
+  --st-glass-line: rgba(255,255,255,.14);
+  --st-bar-shadow: 0 6px 18px rgba(0,0,0,.32);
+}
+
+* { box-sizing: border-box; }
+html {
+  color-scheme: dark;
+  /* fluid root: 14 px at 1280, ~16 px at 1920, ~18 px at 2560, 21 px at 3840 - the chart labels scale with it */
+  font-size: clamp(14px, calc(9px + 0.36vw), 21px);
+  -webkit-text-size-adjust: 100%;
+}
+html[data-density="large"] { font-size: clamp(17px, calc(10px + 0.44vw), 26px); }
+html[data-density="wall"]  { font-size: clamp(20px, calc(11px + 0.52vw), 32px); }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--st-bg);
+  color: var(--st-ink);
+  font-family: var(--st-font);
+  font-size: .94rem;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+}
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+a { color: var(--st-accent-text); text-decoration: none; }
+a:hover { text-decoration: underline; }
+::selection { background: var(--st-accent-tint); }
+* { scrollbar-width: thin; scrollbar-color: var(--st-line-strong) transparent; }
+
+.wrap { width: 100%; padding-inline: clamp(16px, 2.2vw, 44px); margin: 0 auto; }
+
+/* ---------------------------------------------------------------- the top bar: Maya's frosted strip */
+.topbar {
+  position: sticky; top: 0; z-index: 30;
+  padding: clamp(10px, 1vw, 18px) 0 clamp(8px, .8vw, 14px);
+  background: var(--st-glass-bar);
+  border-bottom: 1px solid var(--st-glass-line);
+  box-shadow: var(--st-bar-shadow);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  backdrop-filter: blur(18px) saturate(160%);
+}
+.brandline { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.brand { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+.brand-home { font-size: clamp(13px, .92rem, 19px); font-weight: 600; color: var(--st-ink-soft); }
+.brand-home:hover { color: var(--st-ink); text-decoration: none; }
+.brand-sep { color: var(--st-line-strong); font-weight: 400; }
+h1 { margin: 0; font-size: clamp(20px, calc(12px + 1.1vw), 34px); line-height: 1.15; letter-spacing: -.01em; font-weight: 600; }
+.brand-sub { color: var(--st-ink-muted); font-size: clamp(11px, .8rem, 16px); white-space: nowrap; }
+.pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--st-ok); box-shadow: 0 0 0 4px var(--st-ok-tint); flex: none; }
+.pulse.off { background: var(--st-ink-muted); box-shadow: none; }
+
+.status {
+  display: inline-flex; align-items: center; gap: 7px; flex: none;
+  height: clamp(28px, 1.9rem, 38px); padding: 0 clamp(10px, .75rem, 16px);
+  border-radius: var(--st-r-pill); background: var(--st-fill);
+  color: var(--st-ink-muted); font-size: clamp(11px, .8rem, 16px); font-weight: 500;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.status::before { content: ""; width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--st-ink-muted); }
+.status.error { background: var(--st-danger-tint); color: var(--st-danger-text); }
+.status.error::before { background: var(--st-danger); }
+.status.connecting { background: var(--st-warn-tint); color: var(--st-warn-text); }
+.status.connecting::before { background: var(--st-warn); animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .3; } }
+
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-top: clamp(8px, .8vw, 14px); }
+
+/* segmented choices and fields, exactly as components.css */
+.seg { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: var(--st-r-md); background: var(--st-fill); }
+.seg button {
+  height: clamp(28px, 1.9rem, 38px); padding: 0 clamp(10px, .8rem, 16px);
+  border: 0; border-radius: var(--st-r-sm); background: transparent;
+  color: var(--st-ink-muted); font-size: clamp(12px, .82rem, 16px); font-weight: 500; white-space: nowrap;
+  transition: background var(--st-dur), color var(--st-dur);
+}
+.seg button:hover { color: var(--st-ink); }
+.seg button.active, .seg button[aria-checked="true"], .seg button[aria-pressed="true"] {
+  background: var(--st-seg-on); color: var(--st-ink); box-shadow: var(--st-seg-shadow);
+}
+.density button { padding-inline: clamp(9px, .65rem, 14px); }
+
+label.field { display: inline-flex; align-items: center; gap: 8px; color: var(--st-ink-muted); font-size: clamp(12px, .82rem, 16px); }
+input[type="datetime-local"], input[type="text"] {
+  height: clamp(30px, 2rem, 40px); padding: 0 10px;
+  border: 1px solid transparent; border-radius: var(--st-r-row);
+  background: var(--st-fill); color: var(--st-ink); outline: none;
+  font-size: clamp(12px, .82rem, 16px); font-variant-numeric: tabular-nums;
+}
+input[type="datetime-local"] { width: clamp(160px, 12.5rem, 230px); max-width: 70vw; }
+input:focus { border-color: var(--st-focus); box-shadow: 0 0 0 3px var(--st-accent-tint); }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  height: clamp(32px, 2.1rem, 42px); padding: 0 clamp(12px, .9rem, 18px);
+  border: 0; border-radius: var(--st-r-row); background: var(--st-fill);
+  color: var(--st-ink); font-size: clamp(12px, .82rem, 16px); font-weight: 500; white-space: nowrap;
+  transition: background var(--st-dur), color var(--st-dur), opacity var(--st-dur);
+}
+.btn:hover { background: var(--st-fill-hover); }
+.btn.primary { background: var(--st-accent); color: var(--st-accent-ink); font-weight: 600; }
+.btn.primary:hover { background: var(--st-accent-hover); }
+.btn.toggle { background: var(--st-fill); color: var(--st-ink-muted); }
+.btn.toggle .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--st-ink-muted); }
+.btn.toggle.on { background: var(--st-ok-tint); color: var(--st-ok-text); }
+.btn.toggle.on .dot { background: var(--st-ok); box-shadow: 0 0 0 3px rgba(52,211,153,.16); }
+.btn:disabled { opacity: .5; cursor: default; }
+.zoom-info {
+  max-width: min(18rem, 40vw); color: var(--st-accent-text); font-size: clamp(11px, .82rem, 16px);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; visibility: hidden;
+}
+.zoom-info.show { visibility: visible; }
+
+main { padding: clamp(14px, 1.2vw, 22px) 0 clamp(24px, 2vw, 40px); min-height: calc(100vh - 120px); }
+
+.conn-banner {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px;
+  margin: 0 0 clamp(12px, 1vw, 18px); padding: clamp(10px, .8rem, 16px) clamp(14px, 1.1rem, 20px);
+  border-radius: var(--st-r-md); background: var(--st-warn-tint); color: var(--st-warn-text);
+  font-size: clamp(12px, .86rem, 17px);
+}
+.conn-banner[hidden] { display: none; }
+.conn-banner b { color: var(--st-ink); font-weight: 600; }
+
+/* ---------------------------------------------------------------- the numbers strip */
+.summary {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr));
+  gap: clamp(8px, .7rem, 14px); margin-bottom: clamp(12px, 1vw, 18px);
+}
+.stat {
+  min-width: 0; padding: clamp(10px, .8rem, 16px) clamp(12px, 1rem, 18px);
+  border: 0; border-radius: var(--st-r-md); background: var(--st-card);
+}
+.stat .k {
+  color: var(--st-ink-muted); font-size: clamp(11px, .72rem, 15px); font-weight: 500;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.stat .v {
+  margin-top: 2px; color: var(--st-ink); font-size: clamp(20px, 1.5rem, 34px); font-weight: 600;
+  letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.stat .v .unit { margin-left: 3px; color: var(--st-ink-muted); font-size: clamp(11px, .7rem, 14px); font-weight: 500; }
+
+/* ---------------------------------------------------------------- the card grid: 2 / 3 / 4 columns */
+.grid {
+  display: grid;
+  /* auto-fit: 1 column below ~860 px, then 2 / 3 / 4 as the width grows (43rem caps a card at 4 across) */
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, clamp(30rem, 22vw, 43rem)), 1fr));
+  gap: clamp(12px, .9rem, 20px);
+}
+
+.card { position: relative; min-width: 0; border: 0; border-radius: var(--st-r-lg); background: var(--st-card); box-shadow: none; }
+.chart-card {
+  display: flex; flex-direction: column; gap: clamp(10px, .8rem, 16px);
+  padding: clamp(16px, 1.25rem, 26px) clamp(16px, 1.35rem, 30px);
+  min-height: clamp(300px, 18vw, 470px);
+}
+.card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; min-height: 0; }
+.card-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; min-width: 0; flex: 1 1 auto; }
+h2 {
+  margin: 0; max-width: 100%; color: var(--st-ink);
+  font-size: clamp(15px, calc(11px + .55vw), 24px); font-weight: 600; letter-spacing: -.005em;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: zoom-in;
+}
+h2:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 3px; border-radius: var(--st-r-xs); }
+.card.focused h2 { cursor: zoom-out; }
+.card-sub { min-width: 0; color: var(--st-ink-muted); font-size: clamp(11px, .8rem, 16px); font-weight: 400; }
+.last { margin-left: auto; color: var(--st-ink-muted); font-size: clamp(11px, .82rem, 16px); text-align: right; white-space: nowrap; }
+.last b { color: var(--st-ink); font-weight: 600; }
+
+/* the Monitor's legend: a short line, dashed for a mean */
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: -2px 0 0; color: var(--st-ink-muted); font-size: clamp(11px, .78rem, 15px); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.legend i { display: inline-block; width: 14px; height: 3px; flex: none; border-radius: 2px; }
+.finish-legend i { width: 9px; height: 9px; border-radius: 50%; }
+
+.canvas-wrap { position: relative; flex: 1 1 0; min-width: 0; min-height: clamp(160px, 12vw, 280px); }
+canvas { display: block; width: 100%; height: 100%; }
+.canvas-wrap > canvas { position: absolute; inset: 0; }
+.no-data {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  color: var(--st-ink-muted); font-size: clamp(12px, .84rem, 16px); text-align: center;
+  pointer-events: none; opacity: 0; transition: opacity var(--st-dur);
+}
+.no-data.show { opacity: 1; }
+
+/* ---------------------------------------------------------------- Correlate: scatter + window stats */
+.correlation {
+  display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+  gap: clamp(12px, .9rem, 20px); margin-bottom: clamp(12px, .9rem, 20px);
+}
+.correlation[hidden] { display: none; }
+.correlation .chart-card { min-height: clamp(340px, 22vw, 480px); }
+.correlation .canvas-wrap { min-height: clamp(280px, 18vw, 420px); }
+.stats-card { display: flex; flex-direction: column; gap: clamp(10px, .8rem, 16px); padding: clamp(16px, 1.25rem, 26px) clamp(16px, 1.35rem, 30px); }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: clamp(8px, .6rem, 12px); margin-top: 2px; }
+.stats .stat { background: var(--st-inset); }
+.stats .stat .v { font-size: clamp(18px, 1.25rem, 28px); }
+.stats-note { margin-top: auto; color: var(--st-ink-muted); font-size: clamp(11px, .78rem, 15px); line-height: 1.45; }
+@media (max-width: 1100px) { .correlation { grid-template-columns: 1fr; } }
+
+/* ---------------------------------------------------------------- Decode vs context */
+.decode-view { margin-bottom: clamp(12px, .9rem, 20px); }
+.decode-view[hidden] { display: none; }
+.decode-view .chart-card { margin-bottom: clamp(12px, .9rem, 20px); }
+.bar-card { min-height: clamp(300px, 20vw, 440px); }
+.bar-wrap { position: relative; flex: 1 1 0; min-width: 0; min-height: clamp(220px, 16vw, 340px); }
+.bar-wrap > canvas { position: absolute; inset: 0; }
+.decode-scatter-card { min-height: clamp(340px, 24vw, 500px); }
+.decode-canvas-wrap { min-height: clamp(260px, 19vw, 400px); }
+.bucket-table { margin-top: 4px; overflow: auto; }
+.bucket-table table { font-size: clamp(11px, .78rem, 15px); }
+.bucket-table thead th { position: static; cursor: default; padding: 6px 10px; }
+.bucket-table thead th:hover { color: var(--st-ink-muted); }
+.bucket-table tbody td { padding: 5px 10px; }
+.bucket-table .bucket-name { text-align: left; color: var(--st-ink); }
+.decode-caption {
+  margin: 0 0 clamp(12px, .9rem, 20px); padding: clamp(10px, .8rem, 16px) clamp(14px, 1.1rem, 20px);
+  border: 0; border-left: 3px solid var(--st-accent); border-radius: var(--st-r-md);
+  background: var(--st-surface-2); color: var(--st-ink-muted);
+  font-size: clamp(12px, .84rem, 16px); line-height: 1.5;
+}
+.decode-caption b { color: var(--st-ink); font-weight: 600; }
+.decode-caption .hint { color: var(--st-ink-muted); }
+
+/* ---------------------------------------------------------------- Host RAM / Rolling speculation / Disk I/O */
+.hostram-card, .spec-card { min-height: clamp(320px, 20vw, 470px); }
+.hostram-card .card-head, .spec-card .card-head, .disk-card .card-head { flex-wrap: wrap; }
+.hostram-content {
+  flex: 1 1 auto; display: flex; flex-direction: column; justify-content: center;
+  gap: clamp(10px, .8rem, 16px); min-width: 0; padding: 4px 0 2px;
+}
+.hostram-empty { padding: 10px 0; color: var(--st-ink-muted); font-size: clamp(12px, .86rem, 17px); }
+.hostram-bar {
+  display: flex; width: 100%; height: clamp(26px, 2rem, 44px); overflow: hidden;
+  border: 0; border-radius: var(--st-r-sm); background: var(--st-inset);
+}
+.hostram-bar[hidden], .hostram-empty[hidden] { display: none; }
+.hostram-seg { display: block; height: 100%; min-width: 0; }
+.hostram-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; min-width: 0; color: var(--st-ink-muted); font-size: clamp(11px, .8rem, 16px); }
+.hostram-legend span { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.hostram-legend i { width: 10px; height: 10px; flex: none; border-radius: 3px; }
+.hostram-legend b { color: var(--st-ink); font-weight: 600; }
+.chart-note { margin-top: 2px; color: var(--st-ink-muted); font-size: clamp(10px, .74rem, 14px); line-height: 1.4; }
+.disk-card h2 { flex: 0 0 auto; }
+.disk-card .card-sub, .disk-card .last { white-space: normal; }
+
+.spec-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; color: var(--st-ink-muted); font-size: clamp(11px, .8rem, 16px); }
+.spec-controls .seg button { padding-inline: 10px; }
+.spec-controls .spec-meta { color: var(--st-ink-muted); }
+.spec-wrap { min-height: clamp(190px, 14vw, 300px); }
+.spec-pos { margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--st-line); }
+.spec-pos[hidden] { display: none; }
+.spec-pos-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 10px; }
+.spec-pos-head h3 { margin: 0; color: var(--st-ink); font-size: clamp(13px, .9rem, 18px); font-weight: 600; }
+.spec-pos-head span { color: var(--st-ink-muted); font-size: clamp(10px, .74rem, 14px); }
+.spec-pos-wrap { position: relative; height: clamp(150px, 11rem, 240px); min-height: 120px; margin-top: 6px; }
+.spec-pos-wrap > canvas { position: absolute; inset: 0; }
+
+/* ---------------------------------------------------------------- the requests card */
+.requests { margin-top: clamp(12px, .9rem, 20px); overflow: hidden; border-radius: var(--st-r-lg); background: var(--st-card); }
+.reqhead {
+  display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap;
+  padding: clamp(14px, 1.1rem, 22px) clamp(16px, 1.3rem, 26px);
+  border-bottom: 1px solid var(--st-line);
+}
+.reqhead h2 { cursor: zoom-in; }
+.reqhead .spacer { flex: 1; }
+.reqhead .reqmeta { color: var(--st-ink-muted); font-size: clamp(11px, .8rem, 16px); white-space: nowrap; }
+.reqhead input[type="text"] { width: min(22rem, 45vw); }
+.table-wrap { max-height: 34rem; overflow: auto; }
+
+table { width: 100%; border-collapse: collapse; font-size: clamp(12px, .86rem, 17px); }
+thead th {
+  position: sticky; top: 0; z-index: 2;
+  padding: 10px 12px; border-bottom: 1px solid var(--st-line);
+  background: var(--st-surface); color: var(--st-ink-muted);
+  font-weight: 500; text-align: right; white-space: nowrap; cursor: pointer; user-select: none;
+}
+thead th:first-child, tbody td:first-child { text-align: left; }
+thead th:hover { color: var(--st-ink); }
+thead th .arrow { margin-left: 6px; color: var(--st-ink-muted); font-size: .7em; }
+tbody td {
+  padding: 9px 12px; border-bottom: 1px solid var(--st-hair);
+  color: var(--st-ink-soft); text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+tbody tr:hover { background: var(--st-surface-2); }
+tbody td.muted { color: var(--st-ink-muted); }
+tbody td.finish { text-align: center; }
+.badge {
+  display: inline-block; padding: 2px 8px; border-radius: var(--st-r-pill);
+  background: var(--st-ok-tint); color: var(--st-ok-text); font-size: .78em; font-weight: 500;
+}
+.badge.bad { background: var(--st-danger-tint); color: var(--st-danger-text); }
+.empty { padding: 24px; text-align: center; color: var(--st-ink-muted); }
+
+footer {
+  display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 12px;
+  padding: 16px 2px 0; color: var(--st-ink-muted); font-size: clamp(10px, .74rem, 14px);
+}
+
+/* ---------------------------------------------------------------- tooltip */
+.tooltip {
+  position: fixed; z-index: 100; width: min(18rem, calc(100vw - 16px));
+  padding: 12px 14px; border: 0; border-radius: var(--st-r-md);
+  background: var(--st-surface); box-shadow: var(--st-shadow-pop);
+  color: var(--st-ink); font-size: clamp(12px, .86rem, 16px); pointer-events: none;
+}
+.tooltip[hidden] { display: none; }
+.tooltip .tt-time {
+  margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--st-line);
+  color: var(--st-ink); font-weight: 600;
+}
+.tooltip .tt-row { display: flex; align-items: center; gap: 6px; padding: 1px 0; }
+.tooltip .tt-row i { width: 9px; height: 9px; flex: none; border-radius: 2px; }
+.tooltip .tt-row .lbl { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--st-ink-muted); }
+.tooltip .tt-row .val { color: var(--st-ink); font-weight: 600; }
+.tooltip .tt-none { color: var(--st-ink-muted); }
+
+/* ---------------------------------------------------------------- focus: a card fills the viewport */
+.focus-close {
+  display: none; align-items: center; justify-content: center;
+  height: clamp(30px, 2rem, 40px); padding: 0 clamp(10px, .8rem, 16px);
+  border: 0; border-radius: var(--st-r-sm); background: var(--st-fill);
+  color: var(--st-ink-soft); font-size: clamp(11px, .8rem, 16px); font-weight: 500; white-space: nowrap;
+}
+.focus-close:hover { background: var(--st-fill-hover); color: var(--st-ink); }
+
+body.focus-mode { overflow: hidden; }
+body.focus-mode .topbar, body.focus-mode .summary, body.focus-mode footer,
+body.focus-mode .conn-banner { display: none !important; }
+body.focus-mode .correlation, body.focus-mode .decode-view { display: none !important; }
+body.focus-mode .correlation.is-focus-host, body.focus-mode .decode-view.is-focus-host { display: block !important; }
+body.focus-mode .grid { display: block; }
+body.focus-mode .grid .card:not(.focused) { display: none; }
+body.focus-mode .requests:not(.focused) { display: none; }
+body.focus-mode .card.focused {
+  position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column;
+  min-height: 0; margin: 0; padding: clamp(14px, 1.2vw, 26px) clamp(16px, 1.4vw, 32px);
+  border-radius: 0; background: var(--st-bg);
+}
+body.focus-mode .card.focused .canvas-wrap { flex: 1 1 0; min-height: 0; }
+body.focus-mode .card.focused .focus-close { display: inline-flex; }
+body.focus-mode .requests.focused .table-wrap { flex: 1 1 auto; max-height: none; }
+body.focus-mode .requests.focused .reqhead { flex: none; }
+body.focus-mode .correlation.is-focus-host .card:not(.focused),
+body.focus-mode .decode-view.is-focus-host .card:not(.focused) { display: none !important; }
+
+/* density presets: bigger text already comes from the root; give the cards and rows room to match */
+html[data-density="large"] .chart-card { min-height: clamp(340px, 20vw, 520px); }
+html[data-density="wall"] .chart-card { min-height: clamp(380px, 22vw, 620px); }
+html[data-density="large"] tbody td { padding-top: 12px; padding-bottom: 12px; }
+html[data-density="wall"] tbody td { padding-top: 15px; padding-bottom: 15px; }
+html[data-density="wall"] thead th { padding-top: 13px; padding-bottom: 13px; }
+html[data-density="wall"] .legend { gap: 6px 20px; }
+
+/* ---------------------------------------------------------------- a phone: one compact column */
+@media (max-width: 700px) {
+  .wrap { padding-inline: 12px; }
+  .brand-sub { display: none; }
+  .status { max-width: 55vw; }
+  .topbar { padding-top: 10px; }
+  .controls { gap: 6px; }
+  .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid { grid-template-columns: 1fr; }
+  .chart-card { min-height: 300px; padding: 14px; }
+  .card-sub { display: none; }
+  .canvas-wrap { min-height: 190px; }
+  .correlation { grid-template-columns: 1fr; }
+  .correlation .chart-card { min-height: 320px; }
+  .correlation .canvas-wrap { min-height: 220px; }
+  .bar-card { min-height: 300px; }
+  .decode-scatter-card { min-height: 320px; }
+  .decode-canvas-wrap { min-height: 220px; }
+  .reqhead { padding: 12px 14px; }
+  .reqhead input[type="text"] { width: 100%; }
+  .zoom-info { display: none; }
+  .stat .v { font-size: 22px; }
+  .spec-card, .hostram-card { min-height: 300px; }
+  footer { font-size: 11px; }
+}
+
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap">
+    <div class="brandline">
+      <div class="brand">
+        <span class="pulse" id="livePulse"></span>
+        <a class="brand-home" href="/" title="Back to Maya">Maya</a>
+        <span class="brand-sep" aria-hidden="true">/</span>
+        <h1>Metrics</h1>
+        <span class="brand-sub">model server telemetry</span>
+      </div>
+      <div class="status connecting" id="status" role="status" aria-live="polite">connecting…</div>
+    </div>
+    <div class="controls">
+      <div class="seg" id="presets" role="group" aria-label="time presets">
+        <button type="button" data-hours="1" class="active">1h</button>
+        <button type="button" data-hours="3">3h</button>
+        <button type="button" data-hours="6">6h</button>
+        <button type="button" data-hours="12">12h</button>
+        <button type="button" data-hours="24">24h</button>
+      </div>
+      <label class="field">From <input id="from" type="datetime-local" step="1"></label>
+      <label class="field">To <input id="to" type="datetime-local" step="1"></label>
+      <button type="button" class="btn primary" id="apply">Apply</button>
+      <button type="button" class="btn toggle on" id="live" aria-pressed="true"><span class="dot"></span>Live</button>
+      <button type="button" class="btn" id="resetZoom" disabled>Reset zoom</button>
+      <span class="zoom-info" id="zoomInfo" aria-live="polite"></span>
+      <div class="seg" id="views" role="group" aria-label="view">
+        <button type="button" data-view="charts" class="active">Charts</button>
+        <button type="button" data-view="correlate">Correlate</button>
+        <button type="button" data-view="decode">Decode vs context</button>
+      </div>
+      <div class="seg density" id="density" role="group" aria-label="display density" title="text and chart density">
+        <button type="button" data-density="comfortable" class="active" aria-pressed="true">Comfortable</button>
+        <button type="button" data-density="large" aria-pressed="false">Large</button>
+        <button type="button" data-density="wall" aria-pressed="false">Wall</button>
+      </div>
+      <button type="button" class="btn" id="reset">Reset view</button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="conn-banner" id="connBanner" role="status" hidden>
+    <b>Connecting…</b><span>Waiting for the metrics API at /dash/api and /dash/health. The page retries every 5 seconds; nothing is lost.</span>
+  </div>
+
+  <section class="summary" aria-label="latest values">
+    <div class="stat"><div class="k">Active</div><div class="v" id="statActive">-</div></div>
+    <div class="stat"><div class="k">Queued</div><div class="v" id="statQueued">-</div></div>
+    <div class="stat"><div class="k">Decode tok/s</div><div class="v" id="statTok">-</div></div>
+    <div class="stat"><div class="k">VRAM hit</div><div class="v" id="statVram">-</div></div>
+    <div class="stat"><div class="k">RAM experts / token</div><div class="v" id="statRamFetch">-</div></div>
+    <div class="stat"><div class="k">Window</div><div class="v" id="statWindow">-</div></div>
+  </section>
+
+  <section class="correlation" id="correlate" aria-label="request correlation" hidden>
+    <section class="card chart-card">
+      <div class="card-head">
+        <div class="card-title"><h2 title="click to focus this panel">Prompt tokens vs decode tok/s</h2><span class="card-sub">one point per finished request</span></div>
+        <div class="last" id="scatterLast">-</div>
+        <button type="button" class="focus-close" title="close (Esc)">Close</button>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="scatter" role="img" aria-label="prompt tokens versus decode tok per second scatter"></canvas>
+        <div class="no-data" id="scatterEmpty">no requests in this window</div>
+      </div>
+    </section>
+    <section class="card stats-card">
+      <div class="card-head">
+        <div class="card-title"><h2 title="click to focus this panel">Window stats</h2><span class="card-sub" id="statsSub"></span></div>
+        <button type="button" class="focus-close" title="close (Esc)">Close</button>
+      </div>
+      <div class="stats" id="statsGrid"></div>
+      <div class="stats-note">TTFT from prompt_ms; cache hit from hit_rate (fallback reused / prompt tokens); acceptance = drafts kept / offered. Vertical lines on the decode and prefill charts mark request starts.</div>
+    </section>
+  </section>
+
+  <section class="decode-view" id="decode" aria-label="decode versus context" hidden>
+    <section class="card chart-card bar-card">
+      <div class="card-head">
+        <div class="card-title"><h2 title="click to focus this panel">Decode tok/s by prompt size</h2><span class="card-sub">bar = p50 decode tok/s · finished requests in window</span></div>
+        <div class="last" id="bucketLast">-</div>
+        <button type="button" class="focus-close" title="close (Esc)">Close</button>
+      </div>
+      <div class="bar-wrap" id="barWrap">
+        <canvas id="barChart" role="img" aria-label="median decode tokens per second for each prompt token bucket"></canvas>
+        <div class="no-data" id="barEmpty">no requests in this window</div>
+      </div>
+      <div class="bucket-table" id="bucketTable"></div>
+    </section>
+    <section class="card chart-card decode-scatter-card">
+      <div class="card-head">
+        <div class="card-title"><h2 title="click to focus this panel">Prompt tokens vs decode tok/s</h2><span class="card-sub">log prompt size · one point per request</span></div>
+        <div class="legend finish-legend" aria-label="finish and short-output marks">
+          <span><i style="background:#34d399"></i>stop</span>
+          <span><i style="background:#fbbf24"></i>length</span>
+          <span><i style="background:#fb7185"></i>error</span>
+          <span><i style="background:transparent;border:1.5px solid #9d9daa"></i>&le;32 out</span>
+        </div>
+        <div class="last" id="decodeScatterLast">-</div>
+        <button type="button" class="focus-close" title="close (Esc)">Close</button>
+      </div>
+      <div class="canvas-wrap decode-canvas-wrap">
+        <canvas id="decodeScatter" role="img" aria-label="prompt tokens on a logarithmic axis versus decode tokens per second, coloured by finish reason; short outputs are hollow rings"></canvas>
+        <div class="no-data" id="decodeScatterEmpty">no requests in this window</div>
+      </div>
+    </section>
+    <p class="decode-caption" id="decodeCaption"></p>
+  </section>
+
+  <section class="grid" id="grid" aria-label="timeline charts"></section>
+
+  <section class="card requests">
+    <div class="reqhead">
+      <h2 title="click to focus this panel">Finished requests</h2>
+      <span class="reqmeta" id="reqMeta"></span>
+      <span class="spacer"></span>
+      <input id="filter" type="text" placeholder="Filter requests…" autocomplete="off" spellcheck="false" aria-label="Filter requests">
+      <button type="button" class="focus-close" title="close (Esc)">Close</button>
+    </div>
+    <div class="table-wrap">
+      <table id="reqTable">
+        <thead>
+          <tr>
+            <th data-key="time">Time <span class="arrow">▼</span></th>
+            <th data-key="prompt_tokens">Prompt tokens <span class="arrow"></span></th>
+            <th data-key="reused_pct">Reused % <span class="arrow"></span></th>
+            <th data-key="prefill_tok_s">Prefill tok/s <span class="arrow"></span></th>
+            <th data-key="output_tokens">Output tokens <span class="arrow"></span></th>
+            <th data-key="decode_tok_s">Decode tok/s <span class="arrow"></span></th>
+            <th data-key="drafts">Drafts kept/offered <span class="arrow"></span></th>
+            <th data-key="finish">Finish <span class="arrow"></span></th>
+            <th data-key="duration_s">Duration <span class="arrow"></span></th>
+          </tr>
+        </thead>
+        <tbody id="reqBody"><tr><td colspan="9" class="empty">loading requests…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    <span>Maya metrics · local SQLite timeline · 1 s samples</span>
+    <span id="footerHealth">-</span>
+    <span id="footerRange">-</span>
+  </footer>
+</main>
+
+<div id="tooltip" class="tooltip" hidden></div>
+
+<script>
+'use strict';
+
+const MAX_POINTS = 1500;
+const GPU_COLORS = ['#8b7cff', '#38bdf8', '#34d399', '#fbbf24', '#f472b6'];
+const COLORS = {
+  cyan: '#8b7cff', pink: '#f472b6', green: '#34d399',
+  amber: '#fbbf24', purple: '#c084fc', red: '#fb7185',
+  gray: '#9d9daa', blue: '#60a5fa'
+};
+
+// v3: decode vs context
+const BUCKETS = [
+  { label: '0-2K', hi: 2048 },
+  { label: '2-8K', hi: 8192 },
+  { label: '8-32K', hi: 32768 },
+  { label: '32-128K', hi: 131072 },
+  { label: '128K+', hi: Infinity }
+];
+const FINISH_COLORS = { stop: COLORS.green, length: COLORS.amber, error: COLORS.red };
+const FINISH_FALLBACK = COLORS.gray;
+const SHORT_OUTPUT_MAX = 32;
+
+// v4: host RAM by consumer, rolling speculation, disk I/O
+const HOST_COLORS = ['#8b7cff', '#38bdf8', '#34d399', '#fbbf24', '#f472b6',
+  '#fb7185', '#60a5fa', '#2dd4bf', '#f59e0b', '#a78bfa'];
+const SPEC_SIZES = [5, 20, 50];
+const SPEC_ROLL = 5;
+const SPEC_COLOR = { request: '#8b7cff', rolling: '#fbbf24', aggregate: '#34d399' };
+
+// Served by Maya at /dash; the server proxies /dash/api/* and /dash/health to its collector child.
+const API_BASE = '/dash';
+function apiUrl(path) { return API_BASE + path; }
+
+function gpuSeries(field, unit) {
+  const out = [];
+  for (let i = 0; i < 5; i++) {
+    out.push({ key: 'gpu' + i + '_' + field, label: 'GPU ' + i, color: GPU_COLORS[i], unit: unit });
+  }
+  return out;
+}
+
+const CHARTS = [
+  {
+    id: 'decode', title: 'Decode tok/s', sub: 'live and rolling mean',
+    series: [
+      { key: 'tok_s', label: 'live', color: COLORS.cyan, unit: 'tok/s' },
+      { key: 'tok_s_mean', label: 'mean', color: COLORS.amber, unit: 'tok/s', dash: [6, 4] }
+    ],
+    leftMin: 0, fill: true, markers: true
+  },
+  {
+    id: 'prefill', title: 'Prefill tok/s', sub: 'mean',
+    series: [{ key: 'prefill_tok_s_mean', label: 'prefill', color: COLORS.green, unit: 'tok/s' }],
+    leftMin: 0, fill: true, markers: true
+  },
+  {
+    id: 'gpu-util', title: 'Per-GPU utilisation', sub: 'percent',
+    series: gpuSeries('util', '%'), leftMin: 0, leftMax: 100
+  },
+  {
+    id: 'gpu-power', title: 'Per-GPU power', sub: 'watts',
+    series: gpuSeries('power', 'W'), leftMin: 0,
+    refs: [{ value: 210, label: '210 W', color: COLORS.red }]
+  },
+  {
+    id: 'gpu-temp', title: 'Per-GPU temperature', sub: 'degrees C',
+    series: gpuSeries('temp', '°C')
+  },
+  {
+    id: 'vram-ram', title: 'VRAM hit / RAM experts per token', sub: 'dual axis',
+    series: [
+      { key: 'vram_hit', label: 'VRAM hit', color: COLORS.cyan, unit: '%', scale: 100 },
+      { key: 'ram_fetch', label: 'RAM experts/token', color: COLORS.pink, unit: '', axis: 'right' }
+    ],
+    leftMin: 0, leftMax: 100
+  },
+  {
+    id: 'engram', title: 'Engram ms', sub: 'lookup latency',
+    series: [{ key: 'engram_ms', label: 'engram', color: COLORS.purple, unit: 'ms' }],
+    leftMin: 0, fill: true
+  },
+  {
+    id: 'experts', title: 'Expert slots vs CPU experts', sub: 'resident experts',
+    series: [
+      { key: 'expert_slots', label: 'VRAM slots', color: COLORS.cyan, unit: '' },
+      { key: 'cpu_experts', label: 'CPU experts', color: COLORS.amber, unit: '' }
+    ]
+  },
+  {
+    id: 'cpu-ram', title: 'CPU % / RAM used', sub: 'dual axis',
+    series: [
+      { key: 'cpu', label: 'CPU', color: COLORS.green, unit: '%' },
+      { key: 'ram_used_gb', label: 'RAM used', color: COLORS.blue, unit: 'GB', axis: 'right' }
+    ],
+    leftMin: 0, leftMax: 100
+  }
+];
+
+// v4: disk I/O.  The hardware counters are host-wide; tiers.disk_mb is the engine's own expert read per token (the
+// rate is that per token times decode tok/s).  The derived keys are filled in augmentDerivedSeries().
+const DISK_DEF = {
+  id: 'disk-io', title: 'Disk I/O',
+  sub: 'host-wide read/write vs engine expert reads · right: engine share',
+  series: [
+    { key: '_disk_host_read', label: 'host read (all disks)', color: COLORS.cyan, unit: 'MB/s' },
+    { key: '_disk_host_write', label: 'host write (all disks)', color: COLORS.amber, unit: 'MB/s' },
+    { key: '_disk_engine_read', label: 'engine expert read', color: COLORS.pink, unit: 'MB/s', dash: [5, 3] },
+    { key: '_disk_engine_share', label: 'engine share of host read', color: COLORS.green, unit: '%',
+      axis: 'right', dash: [2, 3] }
+  ],
+  leftMin: 0, rightMin: 0, rightMax: 100,
+  lastText: (data) => {
+    const last = (key) => {
+      const pts = data[key] || [];
+      return pts.length ? pts[pts.length - 1].v : null;
+    };
+    const r = last('_disk_host_read'), w = last('_disk_host_write'), e = last('_disk_engine_read');
+    const s = last('_disk_engine_share');
+    if (r == null && w == null && e == null) return '—';
+    const f = (v) => (v == null ? '—' : v.toFixed(v < 10 ? 2 : 1));
+    return 'R ' + f(r) + ' · W ' + f(w) + ' · E ' + f(e) + ' MB/s' +
+      (s == null ? '' : ' · ' + s.toFixed(0) + '%');
+  }
+};
+
+const state = {
+  from: 0,
+  to: 0,
+  spanMs: 3600 * 1000,
+  presetHours: 1,
+  live: true,
+  loading: false,
+  step: 1,
+  series: {},
+  requests: [],
+  sortKey: 'time',
+  sortDir: -1,
+  lastUpdated: 0,
+  timer: null,
+  view: 'charts',
+  zoom: null,
+  host: null,
+  health: null,
+  specN: 20
+};
+
+const $ = (id) => document.getElementById(id);
+const tooltip = $('tooltip');
+const charts = [];
+let activeChart = null;
+let scatter = null;
+let barChart = null;
+let decodeScatter = null;
+let hostRam = null;
+let specChart = null;
+let diskChart = null;
+
+const DENSITY_KEY = 'maya-metrics-density-v1';
+const DENSITIES = ['comfortable', 'large', 'wall'];
+
+function rootFontPx() {
+  return parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+}
+
+function remPx(rem) {
+  return rem * rootFontPx();
+}
+
+function canvasFont(rem) {
+  return '500 ' + (rem * rootFontPx()) + 'px "Outfit", system-ui, -apple-system, sans-serif';
+}
+
+function lineBoost() {
+  return document.documentElement.dataset.density === 'wall' ? 0.5 : 0;
+}
+
+function readDensity() {
+  try {
+    const value = localStorage.getItem(DENSITY_KEY);
+    return DENSITIES.indexOf(value) >= 0 ? value : 'comfortable';
+  } catch (err) {
+    return 'comfortable';
+  }
+}
+
+function applyDensity(value, persist) {
+  const density = DENSITIES.indexOf(value) >= 0 ? value : 'comfortable';
+  document.documentElement.dataset.density = density;
+  document.querySelectorAll('#density button').forEach((b) => {
+    const on = b.dataset.density === density;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  if (persist) {
+    try { localStorage.setItem(DENSITY_KEY, density); } catch (err) { /* private mode */ }
+  }
+  scheduleCanvasResize();
+}
+
+function scheduleCanvasResize() {
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      for (const chart of charts) chart.resize();
+      if (scatter) resizeScatter();
+      if (barChart) resizeBars();
+      if (decodeScatter) resizeDecodeScatter();
+      if (specChart) { resizeSpec(); if (!specChart.pos.hidden) { resizeSpecPos(); drawSpecPos(); } }
+    });
+  });
+}
+
+function esc(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function finite(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function numberOrNull(value) {
+  if (value == null || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+
+function formatFull(ms) {
+  const d = new Date(ms);
+  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) +
+    ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+}
+
+function formatShort(ms) {
+  const d = new Date(ms);
+  return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+
+function formatAxisTime(ms, span) {
+  const d = new Date(ms);
+  if (span <= 15 * 60 * 1000) return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  if (span <= 24 * 3600 * 1000) return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+
+function toInputValue(ms) {
+  const d = new Date(ms);
+  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) +
+    'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+}
+
+function humanSpan(ms) {
+  const mins = Math.round(ms / 60000);
+  if (mins < 60) return mins + 'm';
+  const hours = ms / 3600000;
+  if (Math.abs(hours - Math.round(hours)) < 0.01) return Math.round(hours) + 'h';
+  return hours.toFixed(1) + 'h';
+}
+
+function formatValue(v, unit) {
+  if (!finite(v)) return '—';
+  const abs = Math.abs(v);
+  let text;
+  if (unit === '%') text = v.toFixed(1);
+  else if (unit === 'W' || unit === '°C') text = v.toFixed(1);
+  else if (unit === 'GB') text = abs >= 100 ? v.toFixed(0) : v.toFixed(1);
+  else if (unit === 'ms') text = v.toFixed(2);
+  else if (unit === 'tok/s') text = v.toFixed(1);
+  else if (abs >= 100000) text = (v / 1000).toFixed(0) + 'k';
+  else if (abs >= 1000) text = v.toFixed(0);
+  else if (abs >= 100) text = v.toFixed(1);
+  else if (abs >= 10) text = v.toFixed(1);
+  else if (abs >= 1) text = v.toFixed(2);
+  else if (abs > 0) text = v.toFixed(3);
+  else text = '0';
+  return unit ? text + ' ' + unit : text;
+}
+
+function niceStep(range, count) {
+  if (!(range > 0) || !Number.isFinite(range)) return 1;
+  const raw = range / Math.max(1, count);
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const norm = raw / mag;
+  let step;
+  if (norm <= 1) step = 1;
+  else if (norm <= 2) step = 2;
+  else if (norm <= 5) step = 5;
+  else step = 10;
+  return step * mag;
+}
+
+function makeScale(values, fixedMin, fixedMax, zeroBase) {
+  let lo = Infinity, hi = -Infinity;
+  for (const v of values) {
+    if (!finite(v)) continue;
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  if (!Number.isFinite(lo)) { lo = 0; hi = 1; }
+  if (fixedMin != null) lo = fixedMin;
+  else if (zeroBase) lo = 0;
+  else {
+    if (hi - lo < 1e-9) { hi = lo + 1; lo -= 0.5; }
+    const pad = (hi - lo) * 0.08;
+    lo -= pad;
+    hi += pad;
+  }
+  if (fixedMax != null) hi = fixedMax;
+  else if (hi - lo < 1e-9) hi = lo + 1;
+  if (fixedMin == null && zeroBase) lo = 0;
+  const step = niceStep(hi - lo, 4);
+  if (fixedMin == null) lo = Math.floor(lo / step) * step;
+  if (fixedMax == null) hi = Math.ceil(hi / step) * step;
+  if (hi <= lo) hi = lo + step;
+  const ticks = [];
+  const first = Math.ceil(lo / step) * step;
+  for (let v = first; v <= hi + step * 1e-6; v += step) ticks.push(v);
+  if (ticks.length && ticks[ticks.length - 1] > hi) ticks.pop();
+  return { min: lo, max: hi, step: step, ticks: ticks };
+}
+
+function getPoints(series) {
+  const d = state.series[series.key];
+  if (!d || !Array.isArray(d.t) || !Array.isArray(d.v)) return [];
+  const out = [];
+  const scale = series.scale == null ? 1 : series.scale;
+  const n = Math.min(d.t.length, d.v.length);
+  for (let i = 0; i < n; i++) {
+    const t = Number(d.t[i]) * 1000;
+    const v = Number(d.v[i]) * scale;
+    if (!finite(t) || !finite(v)) continue;
+    if (t < state.from - 1000 || t > state.to + 1000) continue;
+    out.push({ t: t, v: v });
+  }
+  return out;
+}
+
+function nearestPoint(points, ms) {
+  if (!points.length) return null;
+  let lo = 0, hi = points.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].t < ms) lo = mid + 1;
+    else hi = mid;
+  }
+  let best = points[lo];
+  let dist = Math.abs(best.t - ms);
+  if (lo > 0) {
+    const d = Math.abs(points[lo - 1].t - ms);
+    if (d < dist) { best = points[lo - 1]; dist = d; }
+  }
+  return { point: best, dist: dist };
+}
+
+class MetricChart {
+  constructor(def) {
+    this.def = def;
+    this.data = {};
+    this.hoverMs = null;
+    this.hoverX = null;
+    this.card = document.createElement('section');
+    this.card.className = 'card chart-card';
+    const legend = def.series.map((s) => {
+      const dash = s.dash ? 'border-top:1px dashed ' + s.color + ';background:transparent;height:0' :
+        'background:' + s.color;
+      return '<span><i style="' + dash + '"></i>' + esc(s.label) + '</span>';
+    }).join('');
+    this.card.innerHTML =
+      '<div class="card-head">' +
+        '<div class="card-title"><h2 title="click to focus this chart">' + esc(def.title) + '</h2>' +
+        '<span class="card-sub">' + esc(def.sub || '') + '</span></div>' +
+        '<div class="last" data-last>-</div>' +
+        '<button type="button" class="focus-close" title="close (Esc)">close</button>' +
+      '</div>' +
+      '<div class="legend">' + legend + '</div>' +
+      '<div class="canvas-wrap"><canvas role="img" aria-label="' + esc(def.title) + ' timeline"></canvas>' +
+      '<div class="no-data">no samples in this window</div></div>';
+    $('grid').appendChild(this.card);
+    this.canvas = this.card.querySelector('canvas');
+    this.wrap = this.card.querySelector('.canvas-wrap');
+    this.empty = this.card.querySelector('.no-data');
+    this.lastEl = this.card.querySelector('[data-last]');
+    this.ctx = this.canvas.getContext('2d');
+    this.drag = null;
+    this.lastDragEnd = 0;
+    this.resizeObserver = new ResizeObserver(() => this.resize());
+    this.resizeObserver.observe(this.wrap);
+    this.canvas.addEventListener('mousemove', (e) => this.onMove(e));
+    this.canvas.addEventListener('mouseleave', () => this.onLeave());
+    this.card.querySelector('h2').addEventListener('click', () => this.toggleFocus());
+    this.card.querySelector('.focus-close').addEventListener('click', (e) => { e.stopPropagation(); exitFocus(); });
+    this.canvas.addEventListener('mousedown', (e) => this.onDown(e));
+    document.addEventListener('mouseup', (e) => this.onUp(e));
+    this.canvas.addEventListener('dblclick', () => {
+      if (performance.now() - this.lastDragEnd < 350) return;
+      if (state.zoom) resetZoom();
+      else this.toggleFocus();
+    });
+    this.resize();
+  }
+
+  toggleFocus() {
+    if (this.card.classList.contains('focused')) exitFocus();
+    else this.enterFocus();
+  }
+
+  enterFocus() {
+    enterCardFocus(this.card);
+    this.afterLayout();
+  }
+
+  afterLayout() {
+    requestAnimationFrame(() => {
+      this.resize();
+      requestAnimationFrame(() => this.resize());
+    });
+  }
+
+  resize() {
+    const rect = this.wrap.getBoundingClientRect();
+    const u = rootFontPx();
+    const w = Math.max(1, Math.round(rect.width || (40 * u)));
+    const h = Math.max(1, Math.round(rect.height || (14 * u)));
+    const dpr = window.devicePixelRatio || 1;
+    this.canvas.width = Math.round(w * dpr);
+    this.canvas.height = Math.round(h * dpr);
+    this.canvas.style.width = w + 'px';
+    this.canvas.style.height = h + 'px';
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.w = w;
+    this.h = h;
+    this.draw();
+  }
+
+  setData() {
+    this.hoverMs = null;
+    this.hoverX = null;
+    if (activeChart === this) hideTooltip();
+    this.draw();
+  }
+
+  plotBox() {
+    const u = rootFontPx();
+    const big = (this.w || 0) > 36 * u;   // roomier padding on wall-sized cards / focus mode
+    const hasRight = this.def.series.some((s) => s.axis === 'right');
+    return {
+      l: (big ? 6.3 : 5.6) * u,
+      r: hasRight ? (big ? 4.5 : 3.8) * u : (big ? 1.6 : 1) * u,
+      t: (big ? 1.3 : 0.75) * u,
+      b: (big ? 2.6 : 1.8) * u
+    };
+  }
+
+  xToMs(x) {
+    const pad = this.plotBox();
+    const pw = Math.max(1, (this.w || 600) - pad.l - pad.r);
+    return state.from + Math.max(0, Math.min(1, (x - pad.l) / pw)) * (state.to - state.from);
+  }
+
+  onDown(event) {
+    if (event.button !== 0) return;
+    const rect = this.canvas.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    const pad = this.plotBox();
+    const pw = Math.max(1, this.w - pad.l - pad.r);
+    if (x < pad.l || x > pad.l + pw || y < pad.t || y > pad.t + this.h - pad.b) return;
+    this.drag = { x0: x, x1: x, t0: this.xToMs(x), t1: this.xToMs(x) };
+    this.hoverMs = null;
+    hideTooltip();
+    event.preventDefault();
+  }
+
+  onUp() {
+    if (!this.drag) return;
+    const d = this.drag;
+    this.drag = null;
+    const a = Math.min(d.t0, d.t1);
+    const b = Math.max(d.t0, d.t1);
+    if (Math.abs(d.x1 - d.x0) >= 8 && b - a >= 1000) {
+      this.lastDragEnd = performance.now();
+      zoomTo(a, b);
+    } else {
+      updateZoomInfo();
+      this.draw();
+    }
+  }
+
+  draw() {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const w = this.w || 600, h = this.h || 218;
+    ctx.clearRect(0, 0, w, h);
+    const pad = this.plotBox();
+    const pw = Math.max(10, w - pad.l - pad.r);
+    const ph = Math.max(10, h - pad.t - pad.b);
+    const leftSeries = this.def.series.filter((s) => s.axis !== 'right');
+    const rightSeries = this.def.series.filter((s) => s.axis === 'right');
+    const leftValues = [];
+    const rightValues = [];
+    let anyData = false;
+    for (const s of leftSeries) {
+      const pts = getPoints(s);
+      this.data[s.key] = pts;
+      if (pts.length) anyData = true;
+      for (const p of pts) leftValues.push(p.v);
+    }
+    for (const s of rightSeries) {
+      const pts = getPoints(s);
+      this.data[s.key] = pts;
+      if (pts.length) anyData = true;
+      for (const p of pts) rightValues.push(p.v);
+    }
+    for (const ref of (this.def.refs || [])) {
+      if (finite(ref.value)) leftValues.push(ref.value);
+    }
+    this.empty.classList.toggle('show', !anyData);
+
+    const leftScale = makeScale(leftValues, this.def.leftMin, this.def.leftMax, this.def.leftMin == null);
+    let rightScale = null;
+    if (rightSeries.length) {
+      rightScale = makeScale(rightValues, this.def.rightMin, this.def.rightMax, this.def.rightMin == null);
+    }
+
+    const xOf = (ms) => pad.l + ((ms - state.from) / Math.max(1, state.to - state.from)) * pw;
+    const yLeft = (v) => pad.t + ph - ((v - leftScale.min) / Math.max(1e-9, leftScale.max - leftScale.min)) * ph;
+    const yRight = (v) => pad.t + ph - ((v - rightScale.min) / Math.max(1e-9, rightScale.max - rightScale.min)) * ph;
+
+    ctx.save();
+    ctx.font = canvasFont(0.8);
+    ctx.textBaseline = 'middle';
+    const boost = lineBoost();
+
+    // plot background
+    const grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + ph);
+    grad.addColorStop(0, 'rgba(139,124,255,0.04)');
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(pad.l, pad.t, pw, ph);
+
+    // horizontal grid + left labels
+    for (const tick of leftScale.ticks) {
+      const y = yLeft(tick);
+      ctx.strokeStyle = 'rgba(255,255,255,0.10)';
+      ctx.lineWidth = 1 + boost;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, Math.round(y) + 0.5);
+      ctx.lineTo(pad.l + pw, Math.round(y) + 0.5);
+      ctx.stroke();
+      ctx.fillStyle = '#9d9daa';
+      ctx.textAlign = 'right';
+      ctx.fillText(formatValue(tick, this.def.series[0] ? this.def.series[0].unit : '').replace(/\.0+$/, ''), pad.l - 7, y);
+    }
+
+    if (rightScale) {
+      for (const tick of rightScale.ticks) {
+        const y = yRight(tick);
+        ctx.fillStyle = '#9d9daa';
+        ctx.textAlign = 'left';
+        ctx.fillText(formatValue(tick, rightSeries[0].unit).replace(/\.0+$/, ''), pad.l + pw + .5 * rootFontPx(), y);
+      }
+    }
+
+    // x grid + labels
+    const span = state.to - state.from;
+    const xTicks = 5;
+    for (let i = 0; i < xTicks; i++) {
+      const ms = state.from + span * i / (xTicks - 1);
+      const x = xOf(ms);
+      ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+      ctx.lineWidth = 1 + boost;
+      ctx.beginPath();
+      ctx.moveTo(Math.round(x) + 0.5, pad.t);
+      ctx.lineTo(Math.round(x) + 0.5, pad.t + ph);
+      ctx.stroke();
+      ctx.fillStyle = '#9d9daa';
+      ctx.textAlign = i === 0 ? 'left' : (i === xTicks - 1 ? 'right' : 'center');
+      ctx.fillText(formatAxisTime(ms, span), x, pad.t + ph + 1.2 * rootFontPx());
+    }
+
+    // axis frame
+    ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+    ctx.lineWidth = 1 + boost;
+    ctx.strokeRect(pad.l + 0.5, pad.t + 0.5, pw - 1, ph - 1);
+
+    // reference lines
+    for (const ref of (this.def.refs || [])) {
+      if (!finite(ref.value) || ref.value < leftScale.min || ref.value > leftScale.max) continue;
+      const y = yLeft(ref.value);
+      ctx.save();
+      ctx.strokeStyle = ref.color;
+      ctx.globalAlpha = .85;
+      ctx.setLineDash([4, 4]);
+      ctx.lineWidth = 1.5 + boost;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, y);
+      ctx.lineTo(pad.l + pw, y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = ref.color;
+      ctx.textAlign = 'right';
+      ctx.font = canvasFont(0.74);
+      ctx.fillText(ref.label, pad.l + pw - .5 * rootFontPx(), y - .7 * rootFontPx());
+      ctx.restore();
+    }
+
+    // correlation view: each finished request's start time, as a thin vertical line
+    if (this.def.markers && state.view === 'correlate') {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(251,191,36,0.30)';
+      ctx.lineWidth = 1 + boost;
+      ctx.beginPath();
+      let drawn = 0;
+      for (const r of state.requests) {
+        const t = Number(r.time) * 1000;
+        if (!finite(t) || t < state.from || t > state.to) continue;
+        const x = Math.round(xOf(t)) + 0.5;
+        ctx.moveTo(x, pad.t);
+        ctx.lineTo(x, pad.t + ph);
+        if (++drawn >= 500) break;
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // the drag selection, as a shaded band with its from - to range
+    if (this.drag && Math.abs(this.drag.x1 - this.drag.x0) >= 2) {
+      const a = Math.min(this.drag.t0, this.drag.t1);
+      const b = Math.max(this.drag.t0, this.drag.t1);
+      const xa = xOf(a);
+      const xb = xOf(b);
+      ctx.save();
+      ctx.fillStyle = 'rgba(139,124,255,0.16)';
+      ctx.fillRect(xa, pad.t, xb - xa, ph);
+      ctx.strokeStyle = 'rgba(139,124,255,0.85)';
+      ctx.lineWidth = 1 + boost;
+      ctx.setLineDash([3, 3]);
+      ctx.strokeRect(Math.min(xa, xb) + 0.5, pad.t + 0.5, Math.abs(xb - xa) - 1, ph - 1);
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#b4aaff';
+      ctx.textAlign = 'left';
+      ctx.font = canvasFont(0.8);
+      ctx.fillText(formatFull(a) + ' – ' + formatFull(b), pad.l + .5 * rootFontPx(), pad.t + 1.2 * rootFontPx());
+      ctx.restore();
+    }
+
+    // series lines
+    const stepMs = Math.max(1, state.step || 1) * 1000;
+    const gapLimit = Math.max(stepMs * 2.8, (span / Math.max(1, pw)) * 4, 2500);
+    for (const s of this.def.series) {
+      const pts = this.data[s.key] || [];
+      if (!pts.length) continue;
+      const yOf = s.axis === 'right' ? yRight : yLeft;
+      ctx.save();
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = (s.dash ? 1.25 : 1.65) + boost;
+      ctx.globalAlpha = .95;
+      if (s.dash) ctx.setLineDash(s.dash);
+      ctx.beginPath();
+      let prev = null;
+      for (const p of pts) {
+        const x = xOf(p.t);
+        const y = yOf(p.v);
+        if (prev == null || p.t - prev > gapLimit) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+        prev = p.t;
+      }
+      ctx.stroke();
+      if (pts.length <= 3) {
+        ctx.fillStyle = s.color;
+        for (const p of pts) {
+          ctx.beginPath();
+          ctx.arc(xOf(p.t), yOf(p.v), 2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    // hover crosshair and points
+    if (this.hoverMs != null && this.hoverMs >= state.from && this.hoverMs <= state.to) {
+      const x = xOf(this.hoverMs);
+      ctx.save();
+      ctx.strokeStyle = 'rgba(236,236,241,0.45)';
+      ctx.lineWidth = 1 + boost;
+      ctx.setLineDash([2, 3]);
+      ctx.beginPath();
+      ctx.moveTo(x, pad.t);
+      ctx.lineTo(x, pad.t + ph);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      for (const s of this.def.series) {
+        const pts = this.data[s.key] || [];
+        const near = nearestPoint(pts, this.hoverMs);
+        if (!near) continue;
+        const xp = xOf(near.point.t);
+        const yp = (s.axis === 'right' ? yRight : yLeft)(near.point.v);
+        ctx.beginPath();
+        ctx.fillStyle = s.color;
+        ctx.arc(xp, yp, 3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#19191d';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // last value readout
+    let lastText = '—';
+    const primary = this.def.series[0];
+    const primaryPts = primary ? (this.data[primary.key] || []) : [];
+    if (primaryPts.length) lastText = formatValue(primaryPts[primaryPts.length - 1].v, primary.unit);
+    if (this.def.series.length > 1 && this.def.series[1].axis === 'right') {
+      const p2 = this.data[this.def.series[1].key] || [];
+      if (p2.length) lastText += ' · ' + formatValue(p2[p2.length - 1].v, this.def.series[1].unit);
+    }
+    if (typeof this.def.lastText === 'function') {
+      const custom = this.def.lastText(this.data);
+      if (custom != null) lastText = custom;
+    }
+    this.lastEl.innerHTML = lastText === '—' ? '—' : '<b>' + esc(lastText) + '</b>';
+
+    ctx.restore();
+  }
+
+  onMove(event) {
+    const rect = this.canvas.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    const pad = this.plotBox();
+    const pw = Math.max(1, this.w - pad.l - pad.r);
+    if (this.drag) {
+      this.drag.x1 = Math.max(pad.l, Math.min(pad.l + pw, x));
+      this.drag.t1 = this.xToMs(this.drag.x1);
+      const a = Math.min(this.drag.t0, this.drag.t1);
+      const b = Math.max(this.drag.t0, this.drag.t1);
+      if (Math.abs(this.drag.x1 - this.drag.x0) >= 2) {
+        setZoomInfo('select ' + formatFull(a) + ' – ' + formatFull(b), true);
+      }
+      this.hoverMs = null;
+      hideTooltip();
+      this.draw();
+      return;
+    }
+    if (x < pad.l || x > pad.l + pw || y < pad.t || y > pad.t + this.h - pad.b) {
+      this.onLeave();
+      return;
+    }
+    const ratio = (x - pad.l) / pw;
+    this.hoverMs = state.from + ratio * (state.to - state.from);
+    this.hoverX = x;
+    activeChart = this;
+    this.draw();
+    this.showTooltip(event, this.hoverMs);
+  }
+
+  onLeave() {
+    this.hoverMs = null;
+    this.hoverX = null;
+    if (activeChart === this) {
+      activeChart = null;
+      hideTooltip();
+    }
+    this.draw();
+  }
+
+  showTooltip(event, ms) {
+    const span = state.to - state.from;
+    const pad = this.plotBox();
+    const pw = Math.max(1, this.w - pad.l - pad.r);
+    const threshold = Math.max(2000, (state.step || 1) * 1000 * 2.2, (span / pw) * 3);
+    let rows = '';
+    for (const s of this.def.series) {
+      const pts = this.data[s.key] || [];
+      const near = nearestPoint(pts, ms);
+      const value = near && near.dist <= threshold ? near.point.v : null;
+      rows += '<div class="tt-row"><i style="background:' + s.color + '"></i>' +
+        '<span class="lbl">' + esc(s.label) + '</span>' +
+        '<span class="val">' + esc(formatValue(value, s.unit)) + '</span></div>';
+    }
+    tooltip.innerHTML = '<div class="tt-time">' + formatFull(ms) + '</div>' + rows;
+    tooltip.hidden = false;
+    const tw = tooltip.offsetWidth || 248;
+    const th = tooltip.offsetHeight || 90;
+    let left = event.clientX + 14;
+    let top = event.clientY + 14;
+    if (left + tw > window.innerWidth - 8) left = event.clientX - tw - 14;
+    if (top + th > window.innerHeight - 8) top = event.clientY - th - 14;
+    tooltip.style.left = Math.max(8, left) + 'px';
+    tooltip.style.top = Math.max(8, top) + 'px';
+  }
+}
+
+function hideTooltip() {
+  tooltip.hidden = true;
+}
+
+function initCharts() {
+  for (const def of CHARTS) charts.push(new MetricChart(def));
+}
+
+
+// v4: host RAM (engine.host), rolling speculation (requests), disk I/O (derived series)
+function formatGB(bytes, digits) {
+  if (!finite(bytes)) return '—';
+  const gb = bytes / (1024 * 1024 * 1024);
+  const d = digits == null ? (gb >= 10 ? 1 : 2) : digits;
+  return gb.toFixed(d) + ' GB';
+}
+
+function initCardFocus(card) {
+  const title = card.querySelector('h2');
+  const close = card.querySelector('.focus-close');
+  if (title && !title.dataset.focusBound) {
+    title.dataset.focusBound = '1';
+    title.setAttribute('tabindex', '0');
+    title.setAttribute('role', 'button');
+    title.setAttribute('aria-label', (title.textContent || 'Card') + ' — focus this card');
+    title.addEventListener('click', () => {
+      if (card.classList.contains('focused')) exitFocus();
+      else enterCardFocus(card);
+    });
+    title.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      if (card.classList.contains('focused')) exitFocus();
+      else enterCardFocus(card);
+    });
+  }
+  if (close) close.addEventListener('click', (event) => { event.stopPropagation(); exitFocus(); });
+}
+
+function enterCardFocus(card) {
+  for (const other of document.querySelectorAll('.card.focused')) other.classList.remove('focused');
+  for (const host of document.querySelectorAll('.is-focus-host')) host.classList.remove('is-focus-host');
+  const section = card.closest('.correlation, .decode-view');
+  card._focusSection = section || null;
+  card._focusWasHidden = !!(section && section.hidden);
+  if (section) { section.hidden = false; section.classList.add('is-focus-host'); }
+  card.classList.add('focused');
+  document.body.classList.add('focus-mode');
+  hideTooltip();
+  if (section) section.scrollTop = 0;
+}
+
+function initHostRam() {
+  const card = document.createElement('section');
+  card.className = 'card chart-card hostram-card';
+  card.innerHTML =
+    '<div class="card-head">' +
+      '<div class="card-title"><h2 title="click to focus this panel">Host RAM</h2>' +
+      '<span class="card-sub">host-wide MemTotal · engine buffers by consumer</span></div>' +
+      '<div class="last" data-host-head>—</div>' +
+      '<button type="button" class="focus-close" title="close (Esc)">close</button>' +
+    '</div>' +
+    '<div class="hostram-content">' +
+      '<div class="hostram-empty" data-host-empty>waiting for the metrics API</div>' +
+      '<div class="hostram-bar" data-host-bar role="img" aria-label="engine host RAM by consumer" hidden></div>' +
+      '<div class="hostram-legend" data-host-legend></div>' +
+    '</div>' +
+    '<div class="chart-note">sum of components = used</div>';
+  $('grid').appendChild(card);
+  hostRam = {
+    card: card,
+    head: card.querySelector('[data-host-head]'),
+    empty: card.querySelector('[data-host-empty]'),
+    bar: card.querySelector('[data-host-bar]'),
+    legend: card.querySelector('[data-host-legend]')
+  };
+  initCardFocus(card);
+}
+
+function renderHostRam() {
+  if (!hostRam) return;
+  const h = state.host;
+  const items = h && Array.isArray(h.items) ? h.items.map((item, index) => {
+    const bytes = numberOrNull(item && item.bytes);
+    return {
+      name: String((item && item.name) || 'unknown') || 'unknown',
+      bytes: bytes != null && bytes > 0 ? bytes : 0,
+      color: HOST_COLORS[index % HOST_COLORS.length]
+    };
+  }) : [];
+  const valid = !!(h && finite(h.total) && finite(h.used) && finite(h.rss) && items.length);
+  if (!valid) {
+    hostRam.head.textContent = '—';
+    hostRam.empty.hidden = false;
+    hostRam.empty.textContent = state.health
+      ? 'this build\'s /dash/health carries no engine HOSTRAM block'
+      : 'waiting for the metrics API';
+    hostRam.bar.hidden = true;
+    hostRam.bar.innerHTML = '';
+    hostRam.legend.innerHTML = '';
+    return;
+  }
+  const used = h.used > 0 ? h.used : items.reduce((sum, item) => sum + item.bytes, 0);
+  hostRam.head.innerHTML = '<b>' + esc(formatGB(h.used)) + '</b> / ' + esc(formatGB(h.total)) +
+    ' · rss ' + esc(formatGB(h.rss));
+  hostRam.empty.hidden = true;
+  hostRam.bar.hidden = false;
+  hostRam.bar.innerHTML = items.filter((item) => item.bytes > 0).map((item) => {
+    const pct = used > 0 ? 100 * item.bytes / used : 0;
+    const title = item.name + ': ' + item.bytes.toLocaleString() + ' bytes (' + pct.toFixed(1) + '%)';
+    return '<span class="hostram-seg" style="width:' + pct.toFixed(4) + '%;background:' + item.color +
+      '" title="' + esc(title) + '"></span>';
+  }).join('');
+  hostRam.legend.innerHTML = items.map((item) =>
+    '<span title="' + esc(item.name + ': ' + item.bytes.toLocaleString() + ' bytes') + '">' +
+      '<i style="background:' + item.color + '"></i>' + esc(item.name) +
+      ' <b>' + esc(formatGB(item.bytes)) + '</b></span>'
+  ).join('');
+}
+
+function initSpeculation() {
+  const card = document.createElement('section');
+  card.className = 'card chart-card spec-card';
+  const sizes = SPEC_SIZES.map((n) => {
+    const on = n === state.specN;
+    return '<button type="button" data-n="' + n + '"' + (on ? ' class="active" aria-pressed="true"' : ' aria-pressed="false"') +
+      '>' + n + '</button>';
+  }).join('');
+  card.innerHTML =
+    '<div class="card-head">' +
+      '<div class="card-title"><h2 title="click to focus this panel">Rolling speculation</h2>' +
+      '<span class="card-sub">acceptance = sum(kept) / sum(offered), last N requests</span></div>' +
+      '<div class="last" data-spec-head>—</div>' +
+      '<button type="button" class="focus-close" title="close (Esc)">close</button>' +
+    '</div>' +
+    '<div class="spec-controls"><span>Last</span><div class="seg" role="group" aria-label="requests in the rolling window">' +
+      sizes + '</div><span class="spec-meta" data-spec-meta></span></div>' +
+    '<div class="canvas-wrap spec-wrap">' +
+      '<canvas data-spec-canvas role="img" aria-label="per-request draft acceptance and its rolling mean"></canvas>' +
+      '<div class="no-data" data-spec-empty>no drafted requests in this window</div>' +
+    '</div>' +
+    '<div class="chart-note" data-spec-note>acceptance = drafts kept / offered; the line is per request, the dashed line their rolling mean</div>' +
+    '<div class="spec-pos" data-spec-pos hidden>' +
+      '<div class="spec-pos-head"><h3>Per-position acceptance</h3><span data-spec-pos-note></span></div>' +
+      '<div class="spec-pos-wrap" data-spec-pos-wrap>' +
+        '<canvas data-spec-pos-canvas role="img" aria-label="draft acceptance by draft position"></canvas>' +
+        '<div class="no-data" data-spec-pos-empty>no per-position data</div>' +
+      '</div>' +
+    '</div>';
+  $('grid').appendChild(card);
+  const canvas = card.querySelector('[data-spec-canvas]');
+  const posCanvas = card.querySelector('[data-spec-pos-canvas]');
+  specChart = {
+    card: card,
+    canvas: canvas,
+    wrap: card.querySelector('.spec-wrap'),
+    ctx: canvas.getContext('2d'),
+    empty: card.querySelector('[data-spec-empty]'),
+    head: card.querySelector('[data-spec-head]'),
+    meta: card.querySelector('[data-spec-meta]'),
+    note: card.querySelector('[data-spec-note]'),
+    pos: card.querySelector('[data-spec-pos]'),
+    posCanvas: posCanvas,
+    posWrap: card.querySelector('[data-spec-pos-wrap]'),
+    posCtx: posCanvas.getContext('2d'),
+    posEmpty: card.querySelector('[data-spec-pos-empty]'),
+    posNote: card.querySelector('[data-spec-pos-note]'),
+    data: null,
+    w: 0, h: 0, plot: null, hover: null,
+    posW: 0, posH: 0
+  };
+  new ResizeObserver(() => resizeSpec()).observe(specChart.wrap);
+  new ResizeObserver(() => { resizeSpecPos(); drawSpecPos(); }).observe(specChart.posWrap);
+  canvas.addEventListener('mousemove', (event) => onSpecMove(event));
+  canvas.addEventListener('mouseleave', () => {
+    if (!specChart) return;
+    specChart.hover = null;
+    drawSpec();
+    hideTooltip();
+  });
+  card.querySelectorAll('.spec-controls [data-n]').forEach((button) => {
+    button.addEventListener('click', () => {
+      state.specN = Number(button.dataset.n) || 20;
+      card.querySelectorAll('.spec-controls [data-n]').forEach((b) => {
+        const on = Number(b.dataset.n) === state.specN;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+      renderSpeculation();
+    });
+  });
+  initCardFocus(card);
+}
+
+function positionsOf(request) {
+  let raw = request && (request.draft_positions != null ? request.draft_positions :
+    request.draftPositions != null ? request.draftPositions :
+    request.per_position != null ? request.per_position :
+    request.positions != null ? request.positions : null);
+  if (raw == null && request) {
+    for (const key of Object.keys(request)) {
+      if (/per.?position|draft.?position/i.test(key) && request[key] != null) { raw = request[key]; break; }
+    }
+  }
+  if (raw == null) return [];
+  if (Array.isArray(raw)) {
+    return raw.map((item, index) => {
+      if (Array.isArray(item) && item.length >= 2) {
+        const kept = numberOrNull(item[0]);
+        const offered = numberOrNull(item[1]);
+        return { pos: index + 1, kept: kept == null ? 0 : kept, offered: offered == null ? 0 : offered };
+      }
+      if (item && typeof item === 'object') {
+        const pos = numberOrNull(item.pos != null ? item.pos : item.position);
+        const kept = numberOrNull(item.kept != null ? item.kept : item.accepted);
+        const offered = numberOrNull(item.offered != null ? item.offered : item.reached);
+        if (kept != null && offered != null) {
+          return { pos: pos == null ? index + 1 : pos, kept: kept, offered: offered };
+        }
+      }
+      return null;
+    }).filter(Boolean);
+  }
+  if (typeof raw === 'string') {
+    const out = [];
+    const re = /(\d+)\s*[:=]\s*(\d+)\s*\/\s*(\d+)/g;
+    let match;
+    while ((match = re.exec(raw)) !== null) {
+      out.push({ pos: Number(match[1]), kept: Number(match[2]), offered: Number(match[3]) });
+    }
+    return out;
+  }
+  return [];
+}
+
+function computeSpeculation() {
+  const rows = windowRequests()
+    .filter((request) => finite(Number(request.time)))
+    .sort((a, b) => Number(a.time) - Number(b.time));
+  const n = Math.max(1, Number(state.specN) || 20);
+  const last = rows.slice(-n);
+  const points = [];
+  const posMap = new Map();
+  let kept = 0, offered = 0, drafted = 0;
+  for (let i = 0; i < last.length; i++) {
+    const request = last[i];
+    const k = numberOrNull(request.drafts_kept != null ? request.drafts_kept : request.drafts_accepted);
+    const o = numberOrNull(request.drafts_offered);
+    if (k != null && o != null && o > 0) {
+      const pct = Math.max(0, Math.min(100, 100 * k / o));
+      points.push({ i: i + 1, t: Number(request.time) * 1000, pct: pct, kept: k, offered: o, request: request });
+      kept += k;
+      offered += o;
+      drafted++;
+    }
+    for (const item of positionsOf(request)) {
+      if (!(item.offered > 0)) continue;
+      let entry = posMap.get(item.pos);
+      if (!entry) { entry = { pos: item.pos, kept: 0, offered: 0 }; posMap.set(item.pos, entry); }
+      entry.kept += item.kept;
+      entry.offered += item.offered;
+    }
+  }
+  for (let i = 0; i < points.length; i++) {
+    let sum = 0, count = 0;
+    for (let j = Math.max(0, i - SPEC_ROLL + 1); j <= i; j++) { sum += points[j].pct; count++; }
+    points[i].roll = sum / Math.max(1, count);
+  }
+  const positions = Array.from(posMap.values())
+    .filter((entry) => entry.offered > 0)
+    .sort((a, b) => a.pos - b.pos)
+    .map((entry) => ({ pos: entry.pos, kept: entry.kept, offered: entry.offered, pct: 100 * entry.kept / entry.offered }));
+  return {
+    points: points, kept: kept, offered: offered, drafted: drafted, total: last.length, n: n,
+    aggregate: offered > 0 ? 100 * kept / offered : null, positions: positions
+  };
+}
+
+function renderSpeculation() {
+  if (!specChart) return;
+  const d = computeSpeculation();
+  specChart.data = d;
+  if (!d.offered) {
+    specChart.head.textContent = '—';
+    specChart.empty.classList.add('show');
+    specChart.meta.textContent = lastWindowText(d);
+    specChart.note.textContent = 'no drafts offered in this window';
+  } else {
+    specChart.head.innerHTML = '<b>' + d.aggregate.toFixed(1) + '%</b> · ' +
+      d.kept.toLocaleString() + ' / ' + d.offered.toLocaleString();
+    specChart.empty.classList.remove('show');
+    specChart.meta.textContent = lastWindowText(d);
+    specChart.note.textContent = 'acceptance = ' + d.kept.toLocaleString() + ' kept / ' +
+      d.offered.toLocaleString() + ' offered; the line is per request, the dashed line their rolling mean';
+  }
+  drawSpec();
+  if (d.positions.length) {
+    specChart.pos.hidden = false;
+    specChart.posNote.textContent = d.positions.length + ' positions · ' +
+      d.positions.reduce((sum, p) => sum + p.kept, 0).toLocaleString() + ' / ' +
+      d.positions.reduce((sum, p) => sum + p.offered, 0).toLocaleString();
+    resizeSpecPos();
+    drawSpecPos();
+  } else {
+    specChart.pos.hidden = true;
+  }
+}
+
+function lastWindowText(d) {
+  return 'last ' + d.n + ' · ' + d.drafted + ' drafted · ' + d.total + ' in window';
+}
+
+function resizeSpec() {
+  if (!specChart) return;
+  const rect = specChart.wrap.getBoundingClientRect();
+  const u = rootFontPx();
+  const w = Math.max(1, Math.round(rect.width || (40 * u)));
+  const h = Math.max(1, Math.round(rect.height || (13 * u)));
+  const dpr = window.devicePixelRatio || 1;
+  specChart.canvas.width = Math.round(w * dpr);
+  specChart.canvas.height = Math.round(h * dpr);
+  specChart.canvas.style.width = w + 'px';
+  specChart.canvas.style.height = h + 'px';
+  specChart.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  specChart.w = w;
+  specChart.h = h;
+  drawSpec();
+}
+
+function drawSpec() {
+  const s = specChart;
+  if (!s || !s.ctx) return;
+  const ctx = s.ctx;
+  const w = s.w || 600, h = s.h || 260;
+  ctx.clearRect(0, 0, w, h);
+  const d = s.data;
+  const empty = !d || !d.points.length;
+  s.empty.classList.toggle('show', empty);
+  if (empty) { s.plot = null; return; }
+  const u = rootFontPx();
+  const pad = { l: 4.2 * u, r: 1.3 * u, t: 0.9 * u, b: 1.7 * u };
+  const pw = Math.max(10, w - pad.l - pad.r);
+  const ph = Math.max(10, h - pad.t - pad.b);
+  const n = Math.max(2, d.n);
+  const xOf = (index) => pad.l + ((index - 1) / (n - 1)) * pw;
+  const yOf = (value) => pad.t + ph - (Math.max(0, Math.min(100, value)) / 100) * ph;
+  s.plot = { pad: pad, pw: pw, ph: ph, n: n };
+  ctx.font = canvasFont(0.78);
+  // horizontal grid and percent labels
+  for (const tick of [0, 25, 50, 75, 100]) {
+    const y = yOf(tick);
+    ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(pad.l, Math.round(y) + 0.5);
+    ctx.lineTo(pad.l + pw, Math.round(y) + 0.5);
+    ctx.stroke();
+    ctx.fillStyle = '#9d9daa';
+    ctx.textAlign = 'right';
+    ctx.fillText(tick + '%', pad.l - .5 * u, y + .3 * u);
+  }
+  // x ticks: request index within the last N
+  const ticks = [];
+  for (let i = 0; i < 5; i++) {
+    const index = 1 + Math.round(i * (n - 1) / 4);
+    if (ticks[ticks.length - 1] !== index) ticks.push(index);
+  }
+  for (const index of ticks) {
+    const x = xOf(index);
+    ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(Math.round(x) + 0.5, pad.t);
+    ctx.lineTo(Math.round(x) + 0.5, pad.t + ph);
+    ctx.stroke();
+    ctx.fillStyle = '#9d9daa';
+    ctx.textAlign = index === 1 ? 'left' : (index === n ? 'right' : 'center');
+    ctx.fillText('#' + index, x, pad.t + ph + 1.2 * u);
+  }
+  ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(pad.l + 0.5, pad.t + 0.5, pw - 1, ph - 1);
+  // window aggregate as a dashed reference
+  if (d.aggregate != null) {
+    const y = yOf(d.aggregate);
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = SPEC_COLOR.aggregate;
+    ctx.globalAlpha = .8;
+    ctx.beginPath();
+    ctx.moveTo(pad.l, y);
+    ctx.lineTo(pad.l + pw, y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = SPEC_COLOR.aggregate;
+    ctx.textAlign = 'right';
+    ctx.fillText('last ' + d.n + ': ' + d.aggregate.toFixed(1) + '%', pad.l + pw - .5 * u, y - .6 * u);
+    ctx.restore();
+  }
+  // per-request line (drawn first; the rolling line stays readable over it)
+  ctx.save();
+  ctx.strokeStyle = SPEC_COLOR.request;
+  ctx.lineWidth = 1.2 + lineBoost();
+  ctx.globalAlpha = .9;
+  ctx.beginPath();
+  d.points.forEach((p, i) => {
+    const x = xOf(p.i), y = yOf(p.pct);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+  ctx.fillStyle = SPEC_COLOR.request;
+  for (const p of d.points) {
+    ctx.beginPath();
+    ctx.arc(xOf(p.i), yOf(p.pct), Math.min(3.4, 2.2 + lineBoost()), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+  // rolling mean
+  ctx.save();
+  ctx.strokeStyle = SPEC_COLOR.rolling;
+  ctx.lineWidth = 2 + lineBoost();
+  ctx.beginPath();
+  d.points.forEach((p, i) => {
+    const x = xOf(p.i), y = yOf(p.roll);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+  ctx.restore();
+  // hover
+  if (s.hover) {
+    const p = s.hover;
+    const x = xOf(p.i);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(236,236,241,0.45)';
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x, pad.t);
+    ctx.lineTo(x, pad.t + ph);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = SPEC_COLOR.rolling;
+    ctx.beginPath();
+    ctx.arc(x, yOf(p.roll), 3.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function onSpecMove(event) {
+  const s = specChart;
+  if (!s || !s.data || !s.plot || !s.data.points.length) return;
+  const rect = s.canvas.getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  const plot = s.plot;
+  let best = null, bestDist = Infinity;
+  for (const p of s.data.points) {
+    const px = plot.pad.l + ((p.i - 1) / Math.max(1, plot.n - 1)) * plot.pw;
+    const dist = Math.abs(px - x);
+    if (dist < bestDist) { best = p; bestDist = dist; }
+  }
+  if (!best || bestDist > Math.max(14, rootFontPx())) {
+    if (s.hover) { s.hover = null; drawSpec(); }
+    hideTooltip();
+    return;
+  }
+  if (s.hover !== best) { s.hover = best; drawSpec(); }
+  tooltip.innerHTML = '<div class="tt-time">' + formatFull(best.t) + '</div>' +
+    '<div class="tt-row"><i style="background:' + SPEC_COLOR.request + '"></i>' +
+      '<span class="lbl">request acceptance</span><span class="val">' + best.pct.toFixed(1) + '%</span></div>' +
+    '<div class="tt-row"><i style="background:' + SPEC_COLOR.rolling + '"></i>' +
+      '<span class="lbl">rolling ' + SPEC_ROLL + '</span><span class="val">' + best.roll.toFixed(1) + '%</span></div>' +
+    '<div class="tt-row"><i style="background:' + SPEC_COLOR.aggregate + '"></i>' +
+      '<span class="lbl">kept / offered</span><span class="val">' +
+      best.kept.toLocaleString() + ' / ' + best.offered.toLocaleString() + '</span></div>';
+  placeTooltip(event);
+}
+
+function resizeSpecPos() {
+  if (!specChart) return;
+  const rect = specChart.posWrap.getBoundingClientRect();
+  const u = rootFontPx();
+  const w = Math.max(1, Math.round(rect.width || (40 * u)));
+  const h = Math.max(1, Math.round(rect.height || (11 * u)));
+  const dpr = window.devicePixelRatio || 1;
+  specChart.posCanvas.width = Math.round(w * dpr);
+  specChart.posCanvas.height = Math.round(h * dpr);
+  specChart.posCanvas.style.width = w + 'px';
+  specChart.posCanvas.style.height = h + 'px';
+  specChart.posCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  specChart.posW = w;
+  specChart.posH = h;
+}
+
+function drawSpecPos() {
+  const s = specChart;
+  if (!s || !s.posCtx) return;
+  const ctx = s.posCtx;
+  const w = s.posW || 600, h = s.posH || 180;
+  ctx.clearRect(0, 0, w, h);
+  const positions = s.data && s.data.positions ? s.data.positions : [];
+  s.posEmpty.classList.toggle('show', !positions.length);
+  if (!positions.length) return;
+  const u = rootFontPx();
+  const pad = { l: 3.9 * u, r: 1.1 * u, t: 0.8 * u, b: 1.7 * u };
+  const pw = Math.max(10, w - pad.l - pad.r);
+  const ph = Math.max(10, h - pad.t - pad.b);
+  const yOf = (value) => pad.t + ph - (Math.max(0, Math.min(100, value)) / 100) * ph;
+  ctx.font = canvasFont(0.76);
+  for (const tick of [0, 50, 100]) {
+    const y = yOf(tick);
+    ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(pad.l, Math.round(y) + 0.5);
+    ctx.lineTo(pad.l + pw, Math.round(y) + 0.5);
+    ctx.stroke();
+    ctx.fillStyle = '#9d9daa';
+    ctx.textAlign = 'right';
+    ctx.fillText(tick + '%', pad.l - .5 * u, y + .3 * u);
+  }
+  ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+  ctx.strokeRect(pad.l + 0.5, pad.t + 0.5, pw - 1, ph - 1);
+  const slot = pw / Math.max(1, positions.length);
+  const barW = Math.max(2, slot * 0.62);
+  positions.forEach((p, i) => {
+    const x = pad.l + slot * (i + 0.5) - barW / 2;
+    const y = yOf(p.pct);
+    const color = HOST_COLORS[i % HOST_COLORS.length];
+    ctx.fillStyle = color;
+    ctx.globalAlpha = .85;
+    ctx.fillRect(x, y, barW, pad.t + ph - y);
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = '#ececf1';
+    ctx.textAlign = 'center';
+    ctx.fillText(p.pct.toFixed(0) + '%', x + barW / 2, y - .45 * u);
+    ctx.fillStyle = '#9d9daa';
+    ctx.fillText(String(p.pos), x + barW / 2, pad.t + ph + 1.15 * u);
+  });
+}
+
+function initNewPanels() {
+  initHostRam();
+  initSpeculation();
+  diskChart = new MetricChart(DISK_DEF);
+  diskChart.card.classList.add('disk-card');
+  charts.push(diskChart);
+  diskChart.card.insertAdjacentHTML('beforeend',
+    '<div class="chart-note">Host-wide = every process on this host · engine = its per-token expert reads ' +
+    '(MB/token × decode tok/s) · right axis = engine share of host reads</div>');
+  renderHostRam();
+  renderSpeculation();
+}
+
+function nearestSeriesPoint(series, tSec) {
+  if (!series || !Array.isArray(series.t) || !Array.isArray(series.v) || !series.t.length) return null;
+  const n = Math.min(series.t.length, series.v.length);
+  let lo = 0, hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (Number(series.t[mid]) < tSec) lo = mid + 1;
+    else hi = mid;
+  }
+  let best = null, distance = Infinity;
+  for (const index of [lo, lo - 1]) {
+    if (index < 0 || index >= n) continue;
+    const value = Number(series.v[index]);
+    if (!finite(value)) continue;
+    const dist = Math.abs(Number(series.t[index]) - tSec);
+    if (dist < distance) { distance = dist; best = value; }
+  }
+  return best == null ? null : { value: best, distance: distance };
+}
+
+function counterRateSeries(series) {
+  if (!series || !Array.isArray(series.t) || !Array.isArray(series.v) || series.t.length < 2) {
+    return { t: [], v: [] };
+  }
+  const n = Math.min(series.t.length, series.v.length);
+  const t = [], v = [];
+  for (let i = 0; i < n; i++) {
+    const ti = Number(series.t[i]), vi = Number(series.v[i]);
+    if (finite(ti) && finite(vi)) { t.push(ti); v.push(vi); }
+  }
+  if (t.length < 2) return { t: [], v: [] };
+  let increases = 0, decreases = 0;
+  for (let i = 1; i < t.length; i++) {
+    const dt = t[i] - t[i - 1];
+    if (!(dt > 0)) continue;
+    const dv = v[i] - v[i - 1];
+    if (dv > 0) increases++;
+    else if (dv < 0) decreases++;
+  }
+  // The live server already exposes MB/s for these two keys; an older/other endpoint may expose cumulative counters.
+  // A series that only goes up (a reset aside) is read as a counter and differentiated; a fluctuating one passes through.
+  // Host counters are cumulative since boot, so a counter's values are far above a per-second MB/s rate; the live
+  // server already emits MB/s (its telemetry differentiates psutil's io counters).  This keeps that shape untouched
+  // while still differentiating a genuinely cumulative series from an older/other endpoint.
+  const counter = Math.max.apply(null, v) >= 1000 && increases > 0 &&
+    decreases <= Math.max(1, Math.floor((increases + decreases) * 0.05));
+  if (!counter) return { t: t, v: v };
+  const rt = [], rv = [];
+  for (let i = 1; i < t.length; i++) {
+    const dt = t[i] - t[i - 1];
+    const dv = v[i] - v[i - 1];
+    if (dt > 0 && dv >= 0) { rt.push(t[i]); rv.push(dv / dt); }
+  }
+  return { t: rt, v: rv };
+}
+
+function engineDiskReadSeries(perToken, tok, tokMean) {
+  if (!perToken || !Array.isArray(perToken.t) || !Array.isArray(perToken.v)) return { t: [], v: [] };
+  const rate = tok && Array.isArray(tok.t) && tok.t.length ? tok : tokMean;
+  const n = Math.min(perToken.t.length, perToken.v.length);
+  const outT = [], outV = [];
+  for (let i = 0; i < n; i++) {
+    const t = Number(perToken.t[i]), mbPerToken = Number(perToken.v[i]);
+    if (!finite(t) || !finite(mbPerToken)) continue;
+    const near = nearestSeriesPoint(rate, t);
+    const r = near && near.distance <= Math.max(5, 2 * Number(state.step || 1)) ? near.value : 0;
+    outT.push(t);
+    outV.push(Math.max(0, mbPerToken * (finite(r) ? r : 0)));
+  }
+  return { t: outT, v: outV };
+}
+
+function engineShareSeries(hostRead, engineRead) {
+  if (!hostRead || !engineRead || !hostRead.t.length || !engineRead.t.length) return { t: [], v: [] };
+  const outT = [], outV = [];
+  for (let i = 0; i < hostRead.t.length; i++) {
+    const t = Number(hostRead.t[i]), host = Number(hostRead.v[i]);
+    if (!finite(t) || !finite(host)) continue;
+    const near = nearestSeriesPoint(engineRead, t);
+    if (!near || near.distance > Math.max(5, 2 * Number(state.step || 1)) || host <= 0.01) continue;
+    outT.push(t);
+    outV.push(Math.max(0, Math.min(100, 100 * near.value / host)));
+  }
+  return { t: outT, v: outV };
+}
+
+function augmentDerivedSeries() {
+  const hostRead = counterRateSeries(state.series.disk_read_mb);
+  const hostWrite = counterRateSeries(state.series.disk_write_mb);
+  const engineRead = engineDiskReadSeries(state.series.disk_mb, state.series.tok_s, state.series.tok_s_mean);
+  state.series._disk_host_read = hostRead;
+  state.series._disk_host_write = hostWrite;
+  state.series._disk_engine_read = engineRead;
+  state.series._disk_engine_share = engineShareSeries(hostRead, engineRead);
+}
+
+function exitFocus() {
+  const focused = document.querySelector('.card.focused');
+  if (!focused) return;
+  const chart = charts.find((c) => c.card === focused);
+  const section = focused._focusSection;
+  focused.classList.remove('focused');
+  if (section) {
+    section.classList.remove('is-focus-host');
+    if (focused._focusWasHidden) section.hidden = true;
+  }
+  focused._focusSection = null;
+  document.body.classList.remove('focus-mode');
+  if (chart) chart.afterLayout();
+}
+
+function setZoomInfo(text, show) {
+  const el = $('zoomInfo');
+  const on = !!(show && text);
+  el.textContent = on ? text : '';
+  el.classList.toggle('show', on);
+  $('resetZoom').disabled = !state.zoom;
+}
+
+function updateZoomInfo() {
+  if (state.zoom) setZoomInfo('zoom ' + formatFull(state.from) + ' – ' + formatFull(state.to), true);
+  else setZoomInfo('', false);
+}
+
+function zoomTo(fromMs, toMs) {
+  if (!finite(fromMs) || !finite(toMs) || toMs - fromMs < 1000) return false;
+  if (!state.zoom) {
+    state.zoom = { from: state.from, to: state.to, spanMs: state.spanMs, live: state.live,
+      presetHours: state.presetHours };
+  }
+  state.live = false;
+  state.from = fromMs;
+  state.to = toMs;
+  state.spanMs = toMs - fromMs;
+  clearActivePreset();
+  setLiveButton();
+  syncInputs(true);
+  updateZoomInfo();
+  for (const chart of charts) chart.setData();
+  refresh(true);
+  return true;
+}
+
+function resetZoom() {
+  if (!state.zoom) return;
+  const z = state.zoom;
+  state.zoom = null;
+  state.from = z.from;
+  state.to = z.to;
+  state.spanMs = z.spanMs;
+  state.live = z.live;
+  state.presetHours = z.presetHours;
+  if (z.presetHours != null) setActivePreset(z.presetHours);
+  else clearActivePreset();
+  setLiveButton();
+  syncInputs(true);
+  updateZoomInfo();
+  for (const chart of charts) chart.setData();
+  refresh(true);
+}
+
+function setStatus(text, isError) {
+  const el = $('status');
+  el.textContent = text;
+  el.classList.toggle('error', !!isError);
+  el.classList.toggle('connecting', /^connecting/.test(String(text)));
+}
+
+function setConnState(ok) {
+  const banner = $('connBanner');
+  if (banner) banner.hidden = !!ok;
+}
+
+function setLiveButton() {
+  const btn = $('live');
+  btn.classList.toggle('on', state.live);
+  btn.setAttribute('aria-pressed', state.live ? 'true' : 'false');
+  $('livePulse').classList.toggle('off', !state.live);
+}
+
+function syncInputs(force) {
+  const from = $('from');
+  const to = $('to');
+  if (force || document.activeElement !== from) from.value = toInputValue(state.from);
+  if (force || document.activeElement !== to) to.value = toInputValue(state.to);
+}
+
+function clearActivePreset() {
+  document.querySelectorAll('#presets button').forEach((b) => b.classList.remove('active'));
+}
+
+function setActivePreset(hours) {
+  document.querySelectorAll('#presets button').forEach((b) => {
+    b.classList.toggle('active', Number(b.dataset.hours) === hours);
+  });
+}
+
+function applyWindow(from, to, options) {
+  if (!finite(from) || !finite(to) || to <= from) {
+    setStatus('invalid time window', true);
+    return false;
+  }
+  state.from = from;
+  state.to = to;
+  state.spanMs = to - from;
+  if (options && options.live != null) state.live = options.live;
+  if (options && options.presetHours != null) {
+    state.presetHours = options.presetHours;
+    setActivePreset(options.presetHours);
+  } else {
+    clearActivePreset();
+    state.presetHours = null;
+  }
+  setLiveButton();
+  syncInputs(true);
+  return true;
+}
+
+async function refresh(force) {
+  if (state.loading) return;
+  if (!state.live && !force) return;
+  if (state.live) {
+    state.to = Date.now();
+    state.from = state.to - state.spanMs;
+    syncInputs(false);
+  }
+  if (state.to <= state.from) return;
+  state.loading = true;
+  setStatus('loading…', false);
+  const fromSec = state.from / 1000;
+  const toSec = state.to / 1000;
+  const step = Math.max(1, Math.ceil((state.to - state.from) / 1000 / 900));
+  const seriesUrl = apiUrl('/api/series?from=' + fromSec.toFixed(3) + '&to=' + toSec.toFixed(3) + '&step=' + step);
+  const reqUrl = apiUrl('/api/requests?from=' + fromSec.toFixed(3) + '&to=' + toSec.toFixed(3) + '&limit=5000');
+  // The page's data lives behind the server's /dash prefix: the collector's series and requests, and its health
+  // (samples / requests / db size).  /dash/health is the only health route the page reads; its engine.host block,
+  // when a build carries one, fills the Host RAM card.
+  try {
+    const results = await Promise.all([
+      fetch(seriesUrl, { cache: 'no-store', signal: AbortSignal.timeout(8000) }),
+      fetch(reqUrl, { cache: 'no-store', signal: AbortSignal.timeout(8000) }),
+      fetch(apiUrl('/health'), { cache: 'no-store', signal: AbortSignal.timeout(8000) }).catch(() => null)
+    ]);
+    if (!results[0].ok || !results[1].ok) {
+      throw new Error('HTTP ' + results[0].status + '/' + results[1].status);
+    }
+    const seriesPayload = await results[0].json();
+    const requestsPayload = await results[1].json();
+    state.series = (seriesPayload && seriesPayload.series) || {};
+    state.step = (seriesPayload && seriesPayload.step) || step;
+    state.requests = Array.isArray(requestsPayload) ? requestsPayload : [];
+    const healthPayload = results[2] && results[2].ok ? await results[2].json().catch(() => null) : null;
+    state.health = healthPayload && typeof healthPayload === 'object' ? healthPayload : null;
+    const host = state.health && state.health.engine ? state.health.engine.host
+      : (state.health && state.health.host) || null;
+    state.host = host && typeof host === 'object' ? host : null;
+    augmentDerivedSeries();
+    state.lastUpdated = Date.now();
+    for (const chart of charts) chart.setData();
+    updateSummary();
+    renderRequests();
+    renderCorrelation();
+    renderDecodeView();
+    renderHostRam();
+    renderSpeculation();
+    const range = formatShort(state.from) + '–' + formatShort(state.to);
+    $('footerRange').textContent = range + ' · ' + Object.keys(state.series).length + ' series';
+    const health = state.health;
+    $('footerHealth').textContent = health && finite(Number(health.samples))
+      ? Number(health.samples).toLocaleString() + ' samples · ' + Number(health.requests || 0).toLocaleString() +
+        ' requests · db ' + (finite(Number(health.db_mb)) ? Number(health.db_mb).toFixed(1) : '—') + ' MB'
+      : '—';
+    setConnState(true);
+    setStatus((state.live ? 'live' : 'paused') + ' · updated ' + formatFull(state.lastUpdated).slice(11) + ' · ' + humanSpan(state.spanMs) + ' window', false);
+  } catch (err) {
+    setConnState(false);
+    setStatus('connecting… · retrying', false);
+    if (window.console && console.warn) console.warn('metrics api unavailable:', err && err.message ? err.message : err);
+  } finally {
+    state.loading = false;
+  }
+}
+
+function latest(key) {
+  const d = state.series[key];
+  if (!d || !Array.isArray(d.v) || !d.v.length) return null;
+  const v = Number(d.v[d.v.length - 1]);
+  return Number.isFinite(v) ? v : null;
+}
+
+function updateSummary() {
+  const active = latest('active');
+  const queued = latest('queued');
+  const tok = latest('tok_s');
+  const vram = latest('vram_hit');
+  const ramFetch = latest('ram_fetch');
+  $('statActive').textContent = active == null ? '—' : Math.round(active);
+  $('statQueued').textContent = queued == null ? '—' : Math.round(queued);
+  $('statTok').innerHTML = tok == null ? '—' : esc(tok.toFixed(1)) + '<span class="unit">tok/s</span>';
+  $('statVram').innerHTML = vram == null ? '—' : esc((vram * 100).toFixed(1)) + '<span class="unit">%</span>';
+  $('statRamFetch').textContent = ramFetch == null ? '—' : formatValue(ramFetch, '');
+  $('statWindow').textContent = humanSpan(state.spanMs);
+}
+
+function requestRows() {
+  let rows = state.requests.slice();
+  const q = $('filter').value.trim().toLowerCase();
+  if (q) {
+    rows = rows.filter((r) => {
+      const hay = [r.time, r.prompt_tokens, r.reused, r.prefill_tok_s, r.output_tokens,
+        r.decode_tok_s, r.drafts_kept, r.drafts_offered, r.finish, r.duration_s, r.api]
+        .join(' ').toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+  }
+  const key = state.sortKey;
+  rows.sort((a, b) => {
+    let av, bv;
+    if (key === 'reused_pct') {
+      av = a.prompt_tokens ? (a.reused || 0) / a.prompt_tokens : -1;
+      bv = b.prompt_tokens ? (b.reused || 0) / b.prompt_tokens : -1;
+    } else if (key === 'drafts') {
+      av = a.drafts_kept == null ? -1 : a.drafts_kept;
+      bv = b.drafts_kept == null ? -1 : b.drafts_kept;
+    } else {
+      av = a[key];
+      bv = b[key];
+    }
+    if (typeof av === 'string' || typeof bv === 'string') {
+      return state.sortDir * String(av == null ? '' : av).localeCompare(String(bv == null ? '' : bv));
+    }
+    if (!finite(Number(av))) av = -Infinity;
+    if (!finite(Number(bv))) bv = -Infinity;
+    return state.sortDir * (Number(av) - Number(bv));
+  });
+  return rows;
+}
+
+function renderRequests() {
+  const rows = requestRows();
+  const body = $('reqBody');
+  const total = state.requests.length;
+  const filtering = $('filter').value.trim().length > 0;
+  $('reqMeta').textContent = (filtering ? rows.length + ' shown / ' : '') + total + ' finished';
+  if (!rows.length) {
+    body.innerHTML = '<tr><td colspan="9" class="empty">' +
+      (total ? 'no requests match the filter' : 'no finished requests in this window') + '</td></tr>';
+    updateSortHeaders();
+    return;
+  }
+  body.innerHTML = rows.map((r) => {
+    const pct = r.prompt_tokens ? 100 * (r.reused || 0) / r.prompt_tokens : null;
+    const dur = finite(Number(r.duration_s)) ? Number(r.duration_s).toFixed(1) + 's' : '—';
+    const finish = r.finish == null ? '—' : String(r.finish);
+    const finishClass = finish === 'stop' ? 'badge' : 'badge bad';
+    return '<tr>' +
+      '<td title="' + esc(formatFull(Number(r.time) * 1000)) + '">' + esc(formatFull(Number(r.time) * 1000).slice(5)) + '</td>' +
+      '<td>' + (finite(Number(r.prompt_tokens)) ? Number(r.prompt_tokens).toLocaleString() : '—') + '</td>' +
+      '<td>' + (pct == null ? '—' : pct.toFixed(1) + '%') + '</td>' +
+      '<td>' + (finite(Number(r.prefill_tok_s)) ? Number(r.prefill_tok_s).toFixed(1) : '—') + '</td>' +
+      '<td>' + (finite(Number(r.output_tokens)) ? Number(r.output_tokens).toLocaleString() : '—') + '</td>' +
+      '<td>' + (finite(Number(r.decode_tok_s)) ? Number(r.decode_tok_s).toFixed(1) : '—') + '</td>' +
+      '<td>' + (r.drafts_kept == null ? '—' : Number(r.drafts_kept)) + ' / ' + (r.drafts_offered == null ? '—' : Number(r.drafts_offered)) + '</td>' +
+      '<td class="finish"><span class="' + finishClass + '">' + esc(finish) + '</span></td>' +
+      '<td>' + dur + '</td>' +
+    '</tr>';
+  }).join('');
+  updateSortHeaders();
+}
+
+function updateSortHeaders() {
+  document.querySelectorAll('#reqTable thead th').forEach((th) => {
+    const arrow = th.querySelector('.arrow');
+    if (!arrow) return;
+    if (th.dataset.key === state.sortKey) {
+      arrow.textContent = state.sortDir < 0 ? '▼' : '▲';
+    } else {
+      arrow.textContent = '';
+    }
+  });
+}
+
+function windowRequests() {
+  return state.requests.filter((r) => {
+    const t = Number(r.time) * 1000;
+    return finite(t) && t >= state.from && t <= state.to;
+  });
+}
+
+function scatterPoints() {
+  const out = [];
+  for (const r of windowRequests()) {
+    const x = numberOrNull(r.prompt_tokens);
+    const y = numberOrNull(r.decode_tok_s);
+    if (x == null || y == null) continue;
+    out.push({ r: r, t: Number(r.time) * 1000, x: x, y: y });
+  }
+  return out;
+}
+
+function initScatter() {
+  const canvas = $('scatter');
+  if (!canvas) return;
+  scatter = { canvas: canvas, wrap: canvas.parentElement, ctx: canvas.getContext('2d'),
+    empty: $('scatterEmpty'), points: [], hover: null, map: null, w: 0, h: 0 };
+  new ResizeObserver(() => resizeScatter()).observe(scatter.wrap);
+  canvas.addEventListener('mousemove', (e) => onScatterMove(e));
+  canvas.addEventListener('mouseleave', () => {
+    scatter.hover = null;
+    hideTooltip();
+    drawScatter();
+  });
+  resizeScatter();
+}
+
+function resizeScatter() {
+  if (!scatter) return;
+  const rect = scatter.wrap.getBoundingClientRect();
+  const u = rootFontPx();
+  const w = Math.max(1, Math.round(rect.width || (40 * u)));
+  const h = Math.max(1, Math.round(rect.height || (20 * u)));
+  const dpr = window.devicePixelRatio || 1;
+  scatter.canvas.width = Math.round(w * dpr);
+  scatter.canvas.height = Math.round(h * dpr);
+  scatter.canvas.style.width = w + 'px';
+  scatter.canvas.style.height = h + 'px';
+  scatter.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  scatter.w = w;
+  scatter.h = h;
+  drawScatter();
+}
+
+function drawScatter() {
+  if (!scatter || !scatter.ctx) return;
+  const ctx = scatter.ctx;
+  const w = scatter.w || 600;
+  const h = scatter.h || 330;
+  if (!w || !h) return;
+  ctx.clearRect(0, 0, w, h);
+  const u = rootFontPx();
+  const boost = lineBoost();
+  const pad = { l: 5.4 * u, r: 1.1 * u, t: 1 * u, b: 2.4 * u };
+  const pw = Math.max(10, w - pad.l - pad.r);
+  const ph = Math.max(10, h - pad.t - pad.b);
+  const pts = scatterPoints();
+  scatter.points = pts;
+  scatter.empty.classList.toggle('show', !pts.length);
+  $('scatterLast').innerHTML = pts.length ? '<b>' + pts.length + '</b> points' : '—';
+  const xs = pts.map((p) => p.x);
+  const ys = pts.map((p) => p.y);
+  const sx = makeScale(xs, 0, null, true);
+  const sy = makeScale(ys, 0, null, true);
+  const X = (v) => pad.l + ((v - sx.min) / Math.max(1e-9, sx.max - sx.min)) * pw;
+  const Y = (v) => pad.t + ph - ((v - sy.min) / Math.max(1e-9, sy.max - sy.min)) * ph;
+  scatter.map = { x: X, y: Y, pad: pad };
+
+  ctx.save();
+  ctx.font = canvasFont(0.8);
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(139,124,255,0.04)';
+  ctx.fillRect(pad.l, pad.t, pw, ph);
+
+  for (const tick of sy.ticks) {
+    const y = Y(tick);
+    ctx.strokeStyle = 'rgba(255,255,255,0.10)';
+    ctx.lineWidth = 1 + boost;
+    ctx.beginPath();
+    ctx.moveTo(pad.l, Math.round(y) + 0.5);
+    ctx.lineTo(pad.l + pw, Math.round(y) + 0.5);
+    ctx.stroke();
+    ctx.fillStyle = '#9d9daa';
+    ctx.textAlign = 'right';
+    ctx.fillText(formatValue(tick, 'tok/s').replace(/\.0+$/, ''), pad.l - 7, y);
+  }
+  for (const tick of sx.ticks) {
+    const x = X(tick);
+    ctx.fillStyle = '#9d9daa';
+    ctx.textAlign = 'center';
+    ctx.fillText(formatValue(tick, ''), x, pad.t + ph + 1.2 * u);
+  }
+  ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+  ctx.lineWidth = 1 + boost;
+  ctx.strokeRect(pad.l + 0.5, pad.t + 0.5, pw - 1, ph - 1);
+  ctx.fillStyle = '#9d9daa';
+  ctx.textAlign = 'right';
+  ctx.fillText('prompt tokens', pad.l + pw, pad.t + ph + 2.2 * u);
+  ctx.textAlign = 'left';
+  ctx.fillText('decode tok/s', pad.l + 4, pad.t + 10);
+
+  for (const p of pts) {
+    const hovered = scatter.hover === p;
+    ctx.beginPath();
+    ctx.fillStyle = hovered ? COLORS.amber : 'rgba(139,124,255,0.72)';
+    ctx.arc(X(p.x), Y(p.y), hovered ? 5 : 3.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#19191d';
+    ctx.lineWidth = 1 + boost;
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function onScatterMove(event) {
+  if (!scatter || !scatter.map) return;
+  const rect = scatter.canvas.getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  const y = event.clientY - rect.top;
+  const m = scatter.map;
+  let best = null;
+  const hit = 1.1 * rootFontPx();
+  let bestDist = hit * hit;
+  for (const p of scatter.points) {
+    const dx = m.x(p.x) - x;
+    const dy = m.y(p.y) - y;
+    const d = dx * dx + dy * dy;
+    if (d < bestDist) {
+      bestDist = d;
+      best = p;
+    }
+  }
+  if (scatter.hover !== best) {
+    scatter.hover = best;
+    drawScatter();
+  }
+  if (best) showScatterTooltip(event, best);
+  else hideTooltip();
+}
+
+function showScatterTooltip(event, p) {
+  const r = p.r;
+  const promptTokens = numberOrNull(r.prompt_tokens);
+  const reusedCount = numberOrNull(r.reused);
+  const reused = promptTokens != null && promptTokens > 0 && reusedCount != null ? 100 * reusedCount / promptTokens : null;
+  const kept = numberOrNull(r.drafts_kept != null ? r.drafts_kept : r.drafts_accepted);
+  const offered = numberOrNull(r.drafts_offered);
+  const prefill = numberOrNull(r.prefill_tok_s);
+  const rows = [
+    ['Prompt tokens', promptTokens == null ? '—' : promptTokens.toLocaleString()],
+    ['Reused', reused == null ? '—' : reused.toFixed(1) + ' %'],
+    ['Prefill tok/s', prefill == null ? '—' : prefill.toFixed(1)],
+    ['Decode tok/s', p.y.toFixed(1)],
+    ['Drafts kept/offered', (kept == null ? '—' : kept) + ' / ' + (offered == null ? '—' : offered)],
+    ['Finish', r.finish == null ? '—' : String(r.finish)]
+  ];
+  tooltip.innerHTML = '<div class="tt-time">' + formatFull(p.t) + '</div>' +
+    rows.map(([label, value]) => '<div class="tt-row"><i style="background:' + COLORS.cyan + '"></i>' +
+      '<span class="lbl">' + esc(label) + '</span><span class="val">' + esc(value) + '</span></div>').join('');
+  placeTooltip(event);
+}
+
+function placeTooltip(event) {
+  tooltip.hidden = false;
+  const tw = tooltip.offsetWidth || 248;
+  const th = tooltip.offsetHeight || 90;
+  let left = event.clientX + 14;
+  let top = event.clientY + 14;
+  if (left + tw > window.innerWidth - 8) left = event.clientX - tw - 14;
+  if (top + th > window.innerHeight - 8) top = event.clientY - th - 14;
+  tooltip.style.left = Math.max(8, left) + 'px';
+  tooltip.style.top = Math.max(8, top) + 'px';
+}
+
+function meanOf(values) {
+  if (!values.length) return null;
+  return values.reduce((a, b) => a + b, 0) / values.length;
+}
+
+function percentileOf(sorted, p) {
+  if (!sorted.length) return null;
+  const pos = (sorted.length - 1) * p;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  if (lo === hi) return sorted[lo];
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+
+function renderStats() {
+  const reqs = windowRequests();
+  const decode = [];
+  const prefill = [];
+  const ttft = [];
+  const cache = [];
+  const accept = [];
+  for (const r of reqs) {
+    const d = numberOrNull(r.decode_tok_s);
+    if (d != null) decode.push(d);
+    const p = numberOrNull(r.prefill_tok_s);
+    if (p != null) prefill.push(p);
+    const pm = numberOrNull(r.prompt_ms);
+    if (pm != null) ttft.push(pm);
+    const hr = numberOrNull(r.hit_rate);
+    if (hr != null) cache.push(hr <= 1 ? 100 * hr : hr);
+    else {
+      const pt = numberOrNull(r.prompt_tokens);
+      const reused = numberOrNull(r.reused);
+      if (pt != null && pt > 0 && reused != null) cache.push(100 * reused / pt);
+    }
+    const kept = numberOrNull(r.drafts_kept != null ? r.drafts_kept : r.drafts_accepted);
+    const off = numberOrNull(r.drafts_offered);
+    if (kept != null && off != null && off > 0) accept.push(100 * kept / off);
+  }
+  const ds = decode.slice().sort((a, b) => a - b);
+  const num = (v, digits) => (v == null ? '—' : v.toFixed(digits));
+  const stats = [
+    { k: 'mean decode', v: num(meanOf(decode), 1), u: 'tok/s' },
+    { k: 'median decode', v: num(percentileOf(ds, 0.5), 1), u: 'tok/s' },
+    { k: 'p95 decode', v: num(percentileOf(ds, 0.95), 1), u: 'tok/s' },
+    { k: 'mean prefill', v: num(meanOf(prefill), 1), u: 'tok/s' },
+    { k: 'mean TTFT', v: num(meanOf(ttft), 0), u: 'ms' },
+    { k: 'cache hit', v: num(meanOf(cache), 1), u: '%' },
+    { k: 'draft acceptance', v: num(meanOf(accept), 1), u: '%' }
+  ];
+  $('statsGrid').innerHTML = stats.map((s) => '<div class="stat"><div class="k">' + esc(s.k) +
+    '</div><div class="v">' + esc(s.v) + '<span class="unit">' + esc(s.u) + '</span></div></div>').join('');
+  $('statsSub').textContent = reqs.length + ' requests';
+}
+
+function renderCorrelation() {
+  if (!scatter) return;
+  drawScatter();
+  renderStats();
+}
+
+/* ---------- v3: decode vs context ---------- */
+
+function bucketIndexOf(tokens) {
+  for (let i = 0; i < BUCKETS.length; i++) {
+    if (tokens < BUCKETS[i].hi) return i;
+  }
+  return BUCKETS.length - 1;
+}
+
+function bucketStats() {
+  const groups = BUCKETS.map(() => []);
+  for (const r of windowRequests()) {
+    const p = numberOrNull(r.prompt_tokens);
+    const d = numberOrNull(r.decode_tok_s);
+    if (p == null || p <= 0 || d == null) continue;
+    groups[bucketIndexOf(p)].push(d);
+  }
+  return groups.map((values, i) => {
+    const sorted = values.slice().sort((a, b) => a - b);
+    return {
+      bucket: BUCKETS[i],
+      n: sorted.length,
+      p50: percentileOf(sorted, 0.5),
+      mean: meanOf(sorted),
+      p95: percentileOf(sorted, 0.95),
+      min: sorted.length ? sorted[0] : null,
+      max: sorted.length ? sorted[sorted.length - 1] : null
+    };
+  });
+}
+
+function decodeStatsText(values) {
+  const sorted = values.slice().sort((a, b) => a - b);
+  return {
+    n: sorted.length,
+    median: percentileOf(sorted, 0.5),
+    p95: percentileOf(sorted, 0.95),
+    max: sorted.length ? sorted[sorted.length - 1] : null
+  };
+}
+
+function renderBucketTable(stats) {
+  const cell = (v) => (v == null ? '—' : v.toFixed(1));
+  const head = '<thead><tr><th>Prompt bucket</th><th>n</th><th>p50 tok/s</th><th>mean tok/s</th>' +
+    '<th>p95 tok/s</th><th>min tok/s</th><th>max tok/s</th></tr></thead>';
+  const body = stats.map((s) => '<tr><td class="bucket-name">' + esc(s.bucket.label) + '</td>' +
+    '<td>' + s.n + '</td><td>' + cell(s.p50) + '</td><td>' + cell(s.mean) + '</td>' +
+    '<td>' + cell(s.p95) + '</td><td>' + cell(s.min) + '</td><td>' + cell(s.max) + '</td></tr>').join('');
+  $('bucketTable').innerHTML = '<table>' + head + '<tbody>' + body + '</tbody></table>';
+}
+
+function renderDecodeCaption() {
+  const values = [];
+  let short = 0;
+  for (const r of windowRequests()) {
+    const d = numberOrNull(r.decode_tok_s);
+    if (d != null) values.push(d);
+    const out = numberOrNull(r.output_tokens);
+    if (out != null && out <= SHORT_OUTPUT_MAX) short++;
+  }
+  const st = decodeStatsText(values);
+  const fmt = (v) => (v == null ? '—' : v.toFixed(1));
+  $('decodeCaption').innerHTML =
+    'n=<b>' + st.n + '</b> requests in this window; median decode <b>' + fmt(st.median) + '</b> tok/s; ' +
+    'p95 <b>' + fmt(st.p95) + '</b>; max <b>' + fmt(st.max) + '</b>. ' +
+    '<span class="hint">Requests with very short outputs (&le;' + SHORT_OUTPUT_MAX + ' tokens, ' + short +
+    ' in this window) understate steady-state decode and are marked with a hollow ring in the scatter.</span>';
+}
+
+function resizeBars() {
+  if (!barChart) return;
+  const rect = barChart.wrap.getBoundingClientRect();
+  const u = rootFontPx();
+  const w = Math.max(1, Math.round(rect.width || (40 * u)));
+  const h = Math.max(1, Math.round(rect.height || (14 * u)));
+  const dpr = window.devicePixelRatio || 1;
+  barChart.canvas.width = Math.round(w * dpr);
+  barChart.canvas.height = Math.round(h * dpr);
+  barChart.canvas.style.width = w + 'px';
+  barChart.canvas.style.height = h + 'px';
+  barChart.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  barChart.w = w;
+  barChart.h = h;
+  drawBars();
+}
+
+function drawBars(stats) {
+  if (!barChart || !barChart.ctx) return;
+  const ctx = barChart.ctx;
+  const w = barChart.w || 600;
+  const h = barChart.h || 320;
+  if (!w || !h) return;
+  const u = rootFontPx();
+  const boost = lineBoost();
+  ctx.clearRect(0, 0, w, h);
+  const rows = stats || bucketStats();
+  barChart.stats = rows;
+  let total = 0;
+  for (const s of rows) total += s.n;
+  barChart.empty.classList.toggle('show', total === 0);
+  $('bucketLast').innerHTML = total ? '<b>' + total + '</b> samples' : '—';
+  const pad = { l: 6.2 * u, r: 12.2 * u, t: 1 * u, b: 2.2 * u };
+  const pw = Math.max(10, w - pad.l - pad.r);
+  const ph = Math.max(10, h - pad.t - pad.b);
+  let maxP50 = 0;
+  for (const s of rows) if (s.p50 != null && s.p50 > maxP50) maxP50 = s.p50;
+  const scale = makeScale([0, Math.max(1, maxP50)], 0, null, true);
+  const X = (v) => pad.l + ((v - scale.min) / Math.max(1e-9, scale.max - scale.min)) * pw;
+
+  ctx.save();
+  ctx.font = canvasFont(0.78);
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(139,124,255,0.04)';
+  ctx.fillRect(pad.l, pad.t, pw, ph);
+
+  for (const tick of scale.ticks) {
+    const x = X(tick);
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    ctx.lineWidth = 1 + boost;
+    ctx.beginPath();
+    ctx.moveTo(Math.round(x) + 0.5, pad.t);
+    ctx.lineTo(Math.round(x) + 0.5, pad.t + ph);
+    ctx.stroke();
+    ctx.fillStyle = '#9d9daa';
+    ctx.textAlign = 'center';
+    ctx.fillText(formatValue(tick, ''), x, pad.t + ph + 1.1 * u);
+  }
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+  ctx.lineWidth = 1 + boost;
+  ctx.strokeRect(pad.l + 0.5, pad.t + 0.5, pw - 1, ph - 1);
+
+  const rowH = ph / rows.length;
+  const barH = Math.min(rowH * 0.56, 3.2 * u);
+  barChart.rows = [];
+  for (let i = 0; i < rows.length; i++) {
+    const s = rows[i];
+    const y0 = pad.t + rowH * i;
+    const cy = y0 + rowH / 2;
+    barChart.rows.push({ i: i, y0: y0, y1: y0 + rowH });
+    if (barChart.hover === i) {
+      ctx.fillStyle = 'rgba(139,124,255,0.10)';
+      ctx.fillRect(pad.l, y0, pw + pad.r - 0.4 * u, rowH);
+    }
+    ctx.fillStyle = '#c9c9d3';
+    ctx.textAlign = 'right';
+    ctx.fillText(s.bucket.label, pad.l - 0.7 * u, cy);
+    if (s.n > 0 && s.p50 != null) {
+      const x1 = Math.max(pad.l + 2, X(s.p50));
+      const g = ctx.createLinearGradient(pad.l, 0, x1, 0);
+      g.addColorStop(0, 'rgba(139,124,255,0.35)');
+      g.addColorStop(1, 'rgba(139,124,255,0.95)');
+      ctx.fillStyle = g;
+      ctx.fillRect(pad.l, cy - barH / 2, x1 - pad.l, barH);
+      ctx.strokeStyle = 'rgba(180,170,255,0.9)';
+      ctx.lineWidth = 1 + boost;
+      ctx.strokeRect(pad.l + 0.5, cy - barH / 2 + 0.5, Math.max(1, x1 - pad.l - 1), barH - 1);
+      ctx.fillStyle = '#ececf1';
+      ctx.textAlign = 'right';
+      ctx.fillText(s.p50.toFixed(1) + ' tok/s · n=' + s.n, w - 0.55 * u, cy);
+    } else {
+      ctx.strokeStyle = 'rgba(157,157,170,0.35)';
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(pad.l, cy);
+      ctx.lineTo(pad.l + pw, cy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#9d9daa';
+      ctx.textAlign = 'right';
+      ctx.fillText('no samples', w - 0.55 * u, cy);
+    }
+  }
+  ctx.restore();
+}
+
+function onBarMove(event) {
+  if (!barChart || !barChart.rows || !barChart.rows.length) return;
+  const rect = barChart.canvas.getBoundingClientRect();
+  const y = event.clientY - rect.top;
+  let found = -1;
+  for (const row of barChart.rows) {
+    if (y >= row.y0 && y < row.y1) { found = row.i; break; }
+  }
+  if (barChart.hover !== found) {
+    barChart.hover = found;
+    drawBars();
+  }
+  if (found >= 0) showBarTooltip(event, barChart.stats[found]);
+  else hideTooltip();
+}
+
+function showBarTooltip(event, s) {
+  if (!s) return;
+  const fmt = (v) => (v == null ? '—' : v.toFixed(1) + ' tok/s');
+  const rows = [
+    ['Samples', String(s.n)],
+    ['p50', fmt(s.p50)],
+    ['Mean', fmt(s.mean)],
+    ['p95', fmt(s.p95)],
+    ['Min', fmt(s.min)],
+    ['Max', fmt(s.max)]
+  ];
+  tooltip.innerHTML = '<div class="tt-time">' + esc(s.bucket.label) + ' prompt tokens</div>' +
+    rows.map(([label, value]) => '<div class="tt-row"><i style="background:' + COLORS.cyan + '"></i>' +
+      '<span class="lbl">' + esc(label) + '</span><span class="val">' + esc(value) + '</span></div>').join('');
+  placeTooltip(event);
+}
+
+function formatTokensShort(v) {
+  if (v >= 1e6) return (v / 1e6).toFixed(0) + 'M';
+  if (v >= 1000) return (v / 1000).toFixed(0) + 'K';
+  return String(Math.round(v));
+}
+
+function logTicks(l0, l1) {
+  const out = [];
+  for (let e = Math.floor(l0); e <= Math.ceil(l1); e++) {
+    for (const m of [1, 2, 5]) {
+      const v = m * Math.pow(10, e);
+      const lv = Math.log10(v);
+      if (lv >= l0 && lv <= l1) out.push(v);
+    }
+  }
+  return out;
+}
+
+function resizeDecodeScatter() {
+  if (!decodeScatter) return;
+  const rect = decodeScatter.wrap.getBoundingClientRect();
+  const u = rootFontPx();
+  const w = Math.max(1, Math.round(rect.width || (40 * u)));
+  const h = Math.max(1, Math.round(rect.height || (20 * u)));
+  const dpr = window.devicePixelRatio || 1;
+  decodeScatter.canvas.width = Math.round(w * dpr);
+  decodeScatter.canvas.height = Math.round(h * dpr);
+  decodeScatter.canvas.style.width = w + 'px';
+  decodeScatter.canvas.style.height = h + 'px';
+  decodeScatter.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  decodeScatter.w = w;
+  decodeScatter.h = h;
+  drawDecodeScatter();
+}
+
+function drawDecodeScatter() {
+  if (!decodeScatter || !decodeScatter.ctx) return;
+  const ctx = decodeScatter.ctx;
+  const w = decodeScatter.w || 800;
+  const h = decodeScatter.h || 360;
+  if (!w || !h) return;
+  ctx.clearRect(0, 0, w, h);
+  const u = rootFontPx();
+  const boost = lineBoost();
+  const pts = [];
+  for (const r of windowRequests()) {
+    const x = numberOrNull(r.prompt_tokens);
+    const y = numberOrNull(r.decode_tok_s);
+    if (x == null || x <= 0 || y == null) continue;
+    const out = numberOrNull(r.output_tokens);
+    pts.push({
+      r: r,
+      t: Number(r.time) * 1000,
+      x: x,
+      y: y,
+      finish: String(r.finish == null ? '' : r.finish).toLowerCase(),
+      short: out != null && out <= SHORT_OUTPUT_MAX
+    });
+  }
+  decodeScatter.points = pts;
+  decodeScatter.empty.classList.toggle('show', !pts.length);
+  let shortCount = 0;
+  for (const p of pts) if (p.short) shortCount++;
+  $('decodeScatterLast').innerHTML = pts.length ? '<b>' + pts.length + '</b> points · ' + shortCount + ' hollow' : '—';
+
+  const pad = { l: 5.4 * u, r: 1.2 * u, t: 1 * u, b: 2.6 * u };
+  const pw = Math.max(10, w - pad.l - pad.r);
+  const ph = Math.max(10, h - pad.t - pad.b);
+  const sy = makeScale(pts.map((p) => p.y), 0, null, true);
+  let lo = 1;
+  let hi = 10;
+  if (pts.length) {
+    lo = pts[0].x;
+    hi = pts[0].x;
+    for (const p of pts) {
+      if (p.x < lo) lo = p.x;
+      if (p.x > hi) hi = p.x;
+    }
+  }
+  lo = Math.max(1, lo);
+  let l0 = Math.log10(lo);
+  let l1 = Math.log10(Math.max(lo * 1.0001, hi));
+  if (l1 - l0 < 0.4) {
+    const mid = (l0 + l1) / 2;
+    l0 = mid - 0.2;
+    l1 = mid + 0.2;
+  }
+  const xpad = (l1 - l0) * 0.06;
+  l0 -= xpad;
+  l1 += xpad;
+  const X = (v) => pad.l + ((Math.log10(Math.max(1, v)) - l0) / Math.max(1e-9, l1 - l0)) * pw;
+  const Y = (v) => pad.t + ph - ((v - sy.min) / Math.max(1e-9, sy.max - sy.min)) * ph;
+  decodeScatter.map = { x: X, y: Y, pad: pad };
+
+  ctx.save();
+  ctx.font = canvasFont(0.78);
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(139,124,255,0.04)';
+  ctx.fillRect(pad.l, pad.t, pw, ph);
+
+  for (const tick of sy.ticks) {
+    const y = Y(tick);
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    ctx.lineWidth = 1 + boost;
+    ctx.beginPath();
+    ctx.moveTo(pad.l, Math.round(y) + 0.5);
+    ctx.lineTo(pad.l + pw, Math.round(y) + 0.5);
+    ctx.stroke();
+    ctx.fillStyle = '#9d9daa';
+    ctx.textAlign = 'right';
+    ctx.fillText(formatValue(tick, ''), pad.l - 7, y);
+  }
+
+  let lastLabelX = -Infinity;
+  const minGap = 3.2 * u;
+  for (const tick of logTicks(l0, l1)) {
+    const x = X(tick);
+    const mark = x - pad.l;
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.lineWidth = 1 + boost;
+    ctx.beginPath();
+    ctx.moveTo(Math.round(x) + 0.5, pad.t);
+    ctx.lineTo(Math.round(x) + 0.5, pad.t + ph);
+    ctx.stroke();
+    if (x - lastLabelX >= minGap) {
+      ctx.fillStyle = '#9d9daa';
+      ctx.textAlign = 'center';
+      ctx.fillText(formatTokensShort(tick), x, pad.t + ph + 1.15 * u);
+      lastLabelX = x;
+    }
+    if (mark < 0) break;
+  }
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+  ctx.lineWidth = 1 + boost;
+  ctx.strokeRect(pad.l + 0.5, pad.t + 0.5, pw - 1, ph - 1);
+  ctx.fillStyle = '#9d9daa';
+  ctx.textAlign = 'right';
+  ctx.fillText('prompt tokens (log)', pad.l + pw, pad.t + ph + 2.35 * u);
+  ctx.textAlign = 'left';
+  ctx.fillText('decode tok/s', pad.l + 4, pad.t + 0.7 * u);
+
+  for (const p of pts) {
+    const px = X(p.x);
+    const py = Y(p.y);
+    const hovered = decodeScatter.hover === p;
+    const colour = FINISH_COLORS[p.finish] || FINISH_FALLBACK;
+    const baseR = Math.max(3.4, Math.min(10, 0.3 * u));
+    const r = hovered ? baseR * 1.45 : baseR;
+    if (p.short) {
+      ctx.beginPath();
+      ctx.arc(px, py, r, 0, Math.PI * 2);
+      ctx.strokeStyle = hovered ? COLORS.amber : colour;
+      ctx.lineWidth = (hovered ? 2.6 : 2) + boost;
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(px, py, r, 0, Math.PI * 2);
+      ctx.fillStyle = hovered ? COLORS.amber : colour;
+      ctx.fill();
+      ctx.strokeStyle = '#19191d';
+      ctx.lineWidth = 1 + boost;
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+function onDecodeScatterMove(event) {
+  if (!decodeScatter || !decodeScatter.map) return;
+  const rect = decodeScatter.canvas.getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  const y = event.clientY - rect.top;
+  const m = decodeScatter.map;
+  let best = null;
+  const hit = 1.2 * rootFontPx();
+  let bestDist = hit * hit;
+  for (const p of decodeScatter.points) {
+    const dx = m.x(p.x) - x;
+    const dy = m.y(p.y) - y;
+    const d = dx * dx + dy * dy;
+    if (d < bestDist) {
+      bestDist = d;
+      best = p;
+    }
+  }
+  if (decodeScatter.hover !== best) {
+    decodeScatter.hover = best;
+    drawDecodeScatter();
+  }
+  if (best) showDecodeTooltip(event, best);
+  else hideTooltip();
+}
+
+function showDecodeTooltip(event, p) {
+  const r = p.r;
+  const prompt = numberOrNull(r.prompt_tokens);
+  const reusedCount = numberOrNull(r.reused);
+  const reused = prompt != null && prompt > 0 && reusedCount != null ? 100 * reusedCount / prompt : null;
+  const prefill = numberOrNull(r.prefill_tok_s);
+  const out = numberOrNull(r.output_tokens);
+  const rows = [
+    ['Prompt tokens', prompt == null ? '—' : prompt.toLocaleString()],
+    ['Reused', reused == null ? '—' : reused.toFixed(1) + ' %'],
+    ['Prefill tok/s', prefill == null ? '—' : prefill.toFixed(1)],
+    ['Decode tok/s', p.y.toFixed(1)],
+    ['Output tokens', out == null ? '—' : String(out)],
+    ['Finish', p.finish || '—']
+  ];
+  const dot = FINISH_COLORS[p.finish] || FINISH_FALLBACK;
+  tooltip.innerHTML = '<div class="tt-time">' + formatFull(p.t) + '</div>' +
+    rows.map(([label, value]) => '<div class="tt-row"><i style="background:' + dot + '"></i>' +
+      '<span class="lbl">' + esc(label) + '</span><span class="val">' + esc(value) + '</span></div>').join('');
+  placeTooltip(event);
+}
+
+function renderDecodeView() {
+  const stats = bucketStats();
+  drawBars(stats);
+  renderBucketTable(stats);
+  drawDecodeScatter();
+  renderDecodeCaption();
+}
+
+function initDecodeView() {
+  const canvas = $('barChart');
+  const dcanvas = $('decodeScatter');
+  if (!canvas || !dcanvas) return;
+  barChart = {
+    canvas: canvas, wrap: $('barWrap'), ctx: canvas.getContext('2d'),
+    empty: $('barEmpty'), stats: [], hover: -1, rows: [], w: 0, h: 0
+  };
+  new ResizeObserver(() => resizeBars()).observe(barChart.wrap);
+  canvas.addEventListener('mousemove', (e) => onBarMove(e));
+  canvas.addEventListener('mouseleave', () => {
+    if (barChart.hover !== -1) { barChart.hover = -1; drawBars(); }
+    hideTooltip();
+  });
+  decodeScatter = {
+    canvas: dcanvas, wrap: dcanvas.parentElement, ctx: dcanvas.getContext('2d'),
+    empty: $('decodeScatterEmpty'), points: [], hover: null, map: null, w: 0, h: 0
+  };
+  new ResizeObserver(() => resizeDecodeScatter()).observe(decodeScatter.wrap);
+  dcanvas.addEventListener('mousemove', (e) => onDecodeScatterMove(e));
+  dcanvas.addEventListener('mouseleave', () => {
+    if (decodeScatter.hover) { decodeScatter.hover = null; drawDecodeScatter(); }
+    hideTooltip();
+  });
+  resizeBars();
+  resizeDecodeScatter();
+  renderDecodeView();
+}
+
+function setView(view) {
+  state.view = view;
+  document.querySelectorAll('#views button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.view === view);
+  });
+  $('correlate').hidden = view !== 'correlate';
+  $('decode').hidden = view !== 'decode';
+  document.querySelector('.requests').hidden = view !== 'charts';
+  for (const chart of charts) chart.draw();
+  hideTooltip();
+  if (view === 'correlate') {
+    resizeScatter();
+    renderStats();
+  }
+  if (view === 'decode') {
+    resizeBars();
+    resizeDecodeScatter();
+    renderDecodeView();
+  }
+}
+
+function applyCustom() {
+  const f = new Date($('from').value).getTime();
+  const t = new Date($('to').value).getTime();
+  if (!finite(f) || !finite(t) || t <= f) {
+    setStatus('choose a valid from/to range', true);
+    return;
+  }
+  state.live = false;
+  if (!applyWindow(f, t, { live: false, presetHours: null })) return;
+  state.zoom = null;
+  updateZoomInfo();
+  refresh(true);
+}
+
+function toggleLive() {
+  if (state.live) {
+    state.live = false;
+    setLiveButton();
+    setStatus('paused · ' + humanSpan(state.spanMs) + ' window', false);
+  } else {
+    state.live = true;
+    state.zoom = null;
+    state.to = Date.now();
+    state.from = state.to - state.spanMs;
+    setLiveButton();
+    syncInputs(true);
+    updateZoomInfo();
+    refresh(true);
+  }
+}
+
+function resetView() {
+  state.live = true;
+  state.sortKey = 'time';
+  state.sortDir = -1;
+  $('filter').value = '';
+  state.spanMs = 3600 * 1000;
+  state.to = Date.now();
+  state.from = state.to - state.spanMs;
+  state.presetHours = 1;
+  state.zoom = null;
+  setActivePreset(1);
+  setLiveButton();
+  syncInputs(true);
+  updateZoomInfo();
+  refresh(true);
+}
+
+function setPreset(hours) {
+  state.spanMs = hours * 3600 * 1000;
+  state.presetHours = hours;
+  state.zoom = null;
+  state.to = Date.now();
+  state.from = state.to - state.spanMs;
+  setActivePreset(hours);
+  syncInputs(true);
+  updateZoomInfo();
+  refresh(true);
+}
+
+function initControls() {
+  document.querySelectorAll('#presets button').forEach((btn) => {
+    btn.addEventListener('click', () => setPreset(Number(btn.dataset.hours)));
+  });
+  $('apply').addEventListener('click', applyCustom);
+  $('live').addEventListener('click', toggleLive);
+  $('reset').addEventListener('click', resetView);
+  $('resetZoom').addEventListener('click', resetZoom);
+  document.querySelectorAll('#views button').forEach((btn) => {
+    btn.addEventListener('click', () => setView(btn.dataset.view));
+  });
+  document.querySelectorAll('#density button').forEach((btn) => {
+    btn.addEventListener('click', () => applyDensity(btn.dataset.density, true));
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (document.body.classList.contains('focus-mode')) exitFocus();
+    else if (state.zoom) resetZoom();
+  });
+  $('filter').addEventListener('input', renderRequests);
+  $('from').addEventListener('keydown', (e) => { if (e.key === 'Enter') applyCustom(); });
+  $('to').addEventListener('keydown', (e) => { if (e.key === 'Enter') applyCustom(); });
+  document.querySelectorAll('#reqTable thead th[data-key]').forEach((th) => {
+    th.addEventListener('click', () => {
+      const key = th.dataset.key;
+      if (state.sortKey === key) state.sortDir *= -1;
+      else { state.sortKey = key; state.sortDir = -1; }
+      renderRequests();
+    });
+  });
+}
+
+async function liveTick() {
+  if (state.live) await refresh(false);
+  state.timer = window.setTimeout(liveTick, 5000);
+}
+
+function boot() {
+  applyDensity(readDensity(), false);
+  initCharts();
+  initNewPanels();
+  initScatter();
+  initDecodeView();
+  for (const card of document.querySelectorAll('#correlate .card, #decode .card, .requests')) initCardFocus(card);
+  initControls();
+  const now = Date.now();
+  state.spanMs = 3600 * 1000;
+  state.to = now;
+  state.from = now - state.spanMs;
+  syncInputs(true);
+  setLiveButton();
+  refresh(true).then(() => {
+    if (!state.timer) state.timer = window.setTimeout(liveTick, 5000);
+  });
+}
+
+boot();
+</script>
+</body>
+</html>

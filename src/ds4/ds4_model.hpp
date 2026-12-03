@@ -13,6 +13,9 @@
 #pragma once
 
 #include "ds4_logprobs.hpp"
+#include "ds4_kv_store.hpp"
+#include "ds4_kv_state.hpp"
+#include "ds4_prefix_run.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -110,6 +113,7 @@ struct PicMark {
 struct FeedPlan {
     int64_t at = -1;
     int n = 0, logits_rows = 0, slot = -1;
+    int chunk = 0;   // the prompt chunk this plan was made with (per-call, not Impl::chunk)
     std::vector<int> ends;
     int skip = -1, cut_k = 0, cut_r = 0;
     std::vector<int> cone;   // (the cone: the row each layer from `skip` on starts at, later layer by layer; empty: the cut)
@@ -197,8 +201,30 @@ public:
     /// first point through every layer, where the reads after it would have skipped theirs) - else the caller stops the
     /// read at the points, as before
     bool feed_marks(const int* tokens, int n, int logits_rows, int slot,
-                    const std::vector<std::pair<int64_t, bool>>& inner, std::string& err);
+                    const std::vector<std::pair<int64_t, bool>>& inner, std::string& err, bool own = false, int chunk_as = 0,
+                    int tail_at = -1);
+    bool chunked_call(int n);
+    /// run_skips(): whether a run whose first point is `first_mark` rows in leaves its early rows KV-only past the yoco
+    /// layer (a cut in its chunk plan) - then the prompt's rest must not ride in it: the call a replay makes of that rest
+    /// has no such cut, and the two would not be chunked alike
+    bool run_skips(int first_mark) const;
     bool marks_inside(int n, const std::vector<int64_t>& rel) const;
+    /// feed_marks() with `own`: the points are a read's own (a read in runs, ds4_prefix_run.hpp) - kept as a restore
+    /// point is, but apart from the conversation's restore points (they take none of a mark's places) and only until
+    /// the next feed: for slot_save_at().  `chunk_as`: the run's chunks are cut as a read of so many tokens would cut
+    /// them, whatever the run's own length (0: as one of n) - a read in runs keeps the chunks the cuts would make,
+    /// or the whole prompt's.  `tail_at`: a run of the prompt's last piece too (it reads on to the prompt's end, its
+    /// last boundary a point): the row of that boundary in this read - the rows from it are chunked as the call a
+    /// replay makes from it, the piece of its own (the same rows in the same chunks: the replay's own case reads to the
+    /// same logits); it must be the last of the points.  -1: none.
+    /// chunked_call(): whether a call of so many tokens takes the chunked pass - as feed_mark of a prompt's last piece,
+    /// or of the rest of one a replay reads, would; a run takes those rows in only then.
+    /// points_inside(): whether feed_marks(own) of n tokens can keep points at rows `rel` of them (in order, past the
+    /// first token and short of the last, at most points_cap()).  points(): what the last one kept and the read
+    /// reached, in order (empty: none kept, or another feed came since).
+    static constexpr int points_cap() { return kPointsCap; }
+    bool points_inside(int n, const std::vector<int64_t>& rel) const;
+    std::vector<int64_t> points() const;
     /// The next token from the last feed's last logit row (greedy when temperature <= 0).
     int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter);
     /// The request's repetition / frequency / presence penalties (llama.cpp's) for every pick after this - sample() and
@@ -248,6 +274,31 @@ public:
     /// A verify window's tokens at most (y and the drafts after it); verify() takes drafts from any source - those not
     /// the drafter's own draws as a point each (q 1)
     int verify_max() const;
+    bool pipe_decode_active() const;
+    int pipe_rows_max() const;
+    /// Draft-guided expert prefetch: enqueue the experts previously seen for these
+    /// draft tokens. Advisory only; DS4_EXPERT_PREFETCH=1.
+    void prefetch_drafts(const std::vector<int>& drafts, const std::vector<float>& conf = {});
+    /// Capture the current state's per-layer KV into a block payload (staging only).
+    bool capture_kv_block(KvBlock& block, std::string& err);
+    /// Restore a captured per-layer KV payload. Sizes must match exactly; no position/token state is changed.
+    bool restore_kv_block(const KvBlock& block, std::string& err);
+    /// Capture a block's tokens and header, and (kv, the default) its KV payload, for [start, end).
+    bool capture_block_state(uint32_t start, uint32_t end, KvBlockState& state, std::string& err, bool kv = true);
+    /// Everything every device was given is done (each device's streams waited for, then the device): what a
+    /// snapshot of the state is taken after - slot_save waits for the compute stream alone.
+    bool capture_sync(std::string& err);
+    /// Restore a validated block and feed the suffix. Fails closed on a bad block.
+    bool exec_from_block(const KvBlockState& state, const int* suffix, int n, int logits_rows, std::string& err);
+    /// Restore a validated block without feeding a suffix.
+    bool restore_block(const KvBlockState& state, std::string& err);
+    /// Diagnostic: compact host/runtime state for restore comparisons.
+    std::string debug_state() const;
+    /// Quiesce expert-cache swaps; waits for in-flight moves.
+    bool cache_freeze(int timeout_ms = 2000);
+    /// Clear a completed slot_save hold before mutating/capturing the state.
+    void slot_unhold();
+    void cache_unfreeze();
     /// The DSpark drafter's blocks (the pack's mtp.* tensors) are loaded: false for a pack without them or --dspark none
     bool has_drafter() const;
     /// The last draft()'s drafts were drawn from the drafter's distribution (DS4_DSPARK_SAMPLE=1), not its argmax
@@ -295,6 +346,12 @@ public:
     int fed() const;   // the tokens the last feed() / feed_mark() took (all of them unless a yield)
     /// A request starts (before its prompt): DISK_SKIP_AUTO may switch back on here, never mid-answer.
     void begin_request();
+    /// DS4_PROF on in this run: the human "ds4 prompt GPU time" lines, and the serve loop's PROFILE line.
+    bool prof_enabled() const;
+    /// Take this request's prompt GPU time by stage since the last take - attention, between layers, experts, routing
+    /// + shared expert: ms of GPU time, every device's summed, the sums the human "ds4 prompt GPU time" line prints -
+    /// and clear them.
+    void prof_take(double stage_ms[4]);
     /// (#1026) > 0: this start came out short of --reserve-mib; the next keeps this many MiB beside it (its file)
     int reserve_short_mib() const;
     int64_t pos() const;
@@ -375,6 +432,19 @@ public:
     /// 0 and err: nothing was set aside (there is no conversation, a picture's mark is not the state's, or the
     /// conversation is already set aside - unchanged since).
     uint64_t slot_save(std::vector<uint8_t>& out, std::string& err, const std::vector<PicMark>& pics = {});
+    /// slot_save() of the state as it was at position `at`, a point the last read kept on the way (points()): the same
+    /// bytes as a slot_save() taken where a read stopped at `at` - the window rings and the compressors' partial groups
+    /// from the point, the sources' rows as they lie (indexed by position: a later token writes what lies past a
+    /// position, never what lies before it), the checkpoints at or before it - but for the drafter's blocks, whose
+    /// rings are as they are at pos() (the next feed seeds them again).  The state in the model does not move: going
+    /// back to `at` would drop every point past it.  0: no point is kept at `at`, or an error (err).
+    uint64_t slot_save_at(int64_t at, std::vector<uint8_t>& out, std::string& err);
+    void slot_layout(uint32_t& n_layers, uint32_t& n_srcs, uint32_t& ckv_rb, uint32_t& ik_rb) const;
+    /// Diagnostic (tests): where the bytes of a slot of the state at position `at` lie, a line a layer -
+    /// "offset ring bytes end drafter": the window ring is [offset, offset + ring), the compressor's partial group
+    /// the `bytes` after it, `end` the layer's last byte + 1, `drafter` whether the layer is a drafter's block (a read
+    /// keeps no state of those on the way).  A slot without a picture's mark, as the replay's captures are.
+    std::vector<std::string> slot_spans(int64_t at) const;
     /// `data` (a slot's bytes) back into the model: the state at the slot's position n_pos, as slot_save took it -
     /// what a prompt that continues the slot's tokens reads on from (the caller checked the tokens are a prefix and the
     /// pictures agree).  The slot's pictures' marks go to `pics` (`pics` null: a slot that holds pictures is refused -
@@ -425,6 +495,8 @@ public:
     std::string describe() const;
     /// INFO / VRAM lines for the server's Monitor.
     std::vector<std::string> info_lines() const;
+    /// HOSTRAM lines (host RAM by consumer) for the server's Monitor: the INFO total, then a line per component.
+    std::vector<std::string> hostram_lines() const;
     /// Where the main thread and each device's thread of a run of chunks are (any thread may ask; the serve watchdog's
     /// report of a request that stopped moving).
     std::string where() const;
@@ -444,7 +516,7 @@ private:
     bool feed_(const int* tokens, int n, int logits_rows, std::string& err, int after);
     bool feed_mark_(const int* tokens, int n, int logits_rows, int slot, std::string& err);
     bool feed_marks_(const int* tokens, int n, int logits_rows, int slot,
-                     const std::vector<std::pair<int64_t, bool>>& inner, std::string& err);
+                     const std::vector<std::pair<int64_t, bool>>& inner, std::string& err, bool own, int chunk_as, int tail_at);
     bool feed_part_(const FeedPlan& plan, const int* tokens, int k0, int k1, std::string& err);
     std::unique_ptr<Impl> p_;
 };

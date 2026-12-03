@@ -3,6 +3,8 @@
 #include "ds4_kernels.cuh"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_pdl.cuh"
+#include "maya/kernels/lane_xor.hpp"   // RDNA register warp sums/maxes (DPP)
+#include "maya/platform/env_switch.hpp"   // (DS4_XFER_TRACE: an on/off switch)
 #include "ds4_numerics.cuh"
 #include "ds4_q6k.cuh"
 #include "ds4_pool.hpp"
@@ -68,7 +70,11 @@ __device__ __forceinline__ float warp_sum(float v) {
     v += ds4_lane_dpp<0xb1>(v);
     return v;
 #else
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    v += maya_lane_xor<16>(v);
+    v += maya_lane_xor<8>(v);
+    v += maya_lane_xor<4>(v);
+    v += maya_lane_xor<2>(v);
+    v += maya_lane_xor<1>(v);
     return v;
 #endif
 }
@@ -81,7 +87,11 @@ __device__ __forceinline__ float warp_max(float v) {
     v = fmaxf(v, ds4_lane_dpp<0xb1>(v));
     return v;
 #else
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    v = fmaxf(v, maya_lane_xor<16>(v));
+    v = fmaxf(v, maya_lane_xor<8>(v));
+    v = fmaxf(v, maya_lane_xor<4>(v));
+    v = fmaxf(v, maya_lane_xor<2>(v));
+    v = fmaxf(v, maya_lane_xor<1>(v));
     return v;
 #endif
 }
@@ -244,7 +254,7 @@ __device__ __forceinline__ void finish_vec(float* v, int len, const Finish& f, i
         for (int j = 0; j < kFinMax; ++j) {
             if (j >= nj) break;
             const int e = threadIdx.x + j * kThreads;
-            const float other = __shfl_xor_sync(0xffffffffu, r[j], 1);
+            const float other = maya_lane_xor<1>(r[j]);
             if (e >= r0 && e < len) {
                 const int i = (e - r0) >> 1;
                 const float ang = (float) pos * f.freqs[i];
@@ -262,7 +272,7 @@ __device__ __forceinline__ void finish_vec(float* v, int len, const Finish& f, i
             if (j >= nj) break;
             const int e = threadIdx.x + j * kThreads;
             float a = e < len ? fabsf(r[j]) : 0.0f;
-            for (int o = g / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            if (g >= 32) a = fmaxf(a, maya_lane_xor<16>(a)); a = fmaxf(a, maya_lane_xor<8>(a)); a = fmaxf(a, maya_lane_xor<4>(a)); a = fmaxf(a, maya_lane_xor<2>(a)); a = fmaxf(a, maya_lane_xor<1>(a));
             if (e >= len) continue;
             if (f.quant == 1) {
                 const float s = pow2_ceil(fmaxf(a, 1e-4f) * (1.0f / 448.0f));
@@ -284,7 +294,7 @@ __device__ __forceinline__ void finish_vec(float* v, int len, const Finish& f, i
             if (j >= nj) break;
             const int e = threadIdx.x + j * kThreads;
             float a = e < len ? fabsf(r[j]) : 0.0f;
-            for (int o = g / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            if (g >= 32) a = fmaxf(a, maya_lane_xor<16>(a)); a = fmaxf(a, maya_lane_xor<8>(a)); a = fmaxf(a, maya_lane_xor<4>(a)); a = fmaxf(a, maya_lane_xor<2>(a)); a = fmaxf(a, maya_lane_xor<1>(a));
             float q = 0.0f, s = 1.0f;
             if (e < len) {
                 if (f.quant == 1) {
@@ -327,8 +337,7 @@ __device__ __forceinline__ void finish_vec(float* v, int len, const Finish& f, i
             if (j >= nj) break;
             const int e = threadIdx.x + j * kThreads;
             float am = e < len ? fabsf(r[j]) : 0.0f;   // (len % 32 == 0: a warp all in or all past len)
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+            am = warp_max(am);
             if (e >= len) continue;
             const float sc = am / 127.0f;
             q[e] = (int8_t) (am > 0.0f ? __float2int_rn(r[j] / sc) : 0);
@@ -395,15 +404,15 @@ __device__ __forceinline__ void hc_split_row(const float* mx, const float* __res
         const bool on = lane < 16;
         float c = on ? mx[8 + lane] * scale[2] + base[8 + lane] : -FLT_MAX;
         auto row_sum = [&](float v) {
-            v += __shfl_xor_sync(0xffffffffu, v, 1);
-            return v + __shfl_xor_sync(0xffffffffu, v, 2);
+            v += maya_lane_xor<1>(v);
+            return v + maya_lane_xor<2>(v);
         };
         auto col_sum = [&](float v) {
-            v += __shfl_xor_sync(0xffffffffu, v, 4);
-            return v + __shfl_xor_sync(0xffffffffu, v, 8);
+            v += maya_lane_xor<4>(v);
+            return v + maya_lane_xor<8>(v);
         };
-        float m = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 1));
-        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+        float m = fmaxf(c, maya_lane_xor<1>(c));
+        m = fmaxf(m, maya_lane_xor<2>(m));
         c = on ? expf(c - m) : 0.0f;
         c = c / row_sum(c) + eps;                       // softmax over each row, + eps
         c = on ? c : 0.0f;
@@ -493,13 +502,16 @@ __global__ void __launch_bounds__(kThreads) hc_mix_split_kernel(const float* __r
 
 __global__ void __launch_bounds__(1024) hc_pre_norm_kernel(const float* __restrict__ h, const float* __restrict__ mix,
                                                            const float* __restrict__ w, int dim, int hc, float eps,
-                                                           float* __restrict__ x) {
+                                                           float* __restrict__ x, int8_t* __restrict__ q,
+                                                           float* __restrict__ qd) {
     pdl_wait();
     pdl_trigger();
     const int t = blockIdx.x;
     h += (size_t) t * hc * dim;
     mix += (size_t) t * 8;
     x += (size_t) t * dim;
+    if (q != nullptr) q += (size_t) t * dim;
+    if (qd != nullptr) qd += (size_t) t * (dim / 32);
     float r[8];
     float ss = 0.0f;
     int n = 0;
@@ -511,7 +523,20 @@ __global__ void __launch_bounds__(1024) hc_pre_norm_kernel(const float* __restri
     }
     const float inv = rsqrtf(block_sum(ss) / (float) dim + eps);
     n = 0;
-    for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) x[e] = w != nullptr ? r[n] * inv * w[e] : r[n];
+    for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
+        const float v = w != nullptr ? r[n] * inv * w[e] : r[n];
+        x[e] = v;
+        if (q == nullptr) continue;
+        float am = fabsf(v);
+        am = fmaxf(am, maya_lane_xor<16>(am));
+        am = fmaxf(am, maya_lane_xor<8>(am));
+        am = fmaxf(am, maya_lane_xor<4>(am));
+        am = fmaxf(am, maya_lane_xor<2>(am));
+        am = fmaxf(am, maya_lane_xor<1>(am));
+        const float sc = am / 127.0f;
+        q[e] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+        if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
+    }
 }
 
 // abliteration (ds4_ablate.hpp): row t of y loses its component along r, y -= scale * r (r . y); a block a row
@@ -568,8 +593,11 @@ __global__ void __launch_bounds__(1024) hc_split_pre_norm_kernel(const HcFuse a)
             x[e] = v;
             if (q == nullptr) continue;
             float am = fabsf(v);   // (q8_quant_block's ops on the value stored, from the warp's own registers)
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+            am = fmaxf(am, maya_lane_xor<16>(am));
+            am = fmaxf(am, maya_lane_xor<8>(am));
+            am = fmaxf(am, maya_lane_xor<4>(am));
+            am = fmaxf(am, maya_lane_xor<2>(am));
+            am = fmaxf(am, maya_lane_xor<1>(am));
             const float sc = am / 127.0f;
             q[e] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
             if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
@@ -2343,21 +2371,19 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
 #define DS4_ATTN_WMMA 1
 typedef short ds4_s16 __attribute__((ext_vector_type(16)));
 typedef float ds4_f8 __attribute__((ext_vector_type(8)));
-__device__ __forceinline__ ds4_f8 attn_wmma(ds4_s16 a, ds4_s16 b, ds4_f8 c) {
 #if defined(__GFX12__)
-    using s8 = short __attribute__((ext_vector_type(8)));
-    const int k0 = (threadIdx.x & 31) / 16 * 8;
-    s8 aa, bb;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        aa[i] = a[k0 + i];
-        bb[i] = b[k0 + i];
-    }
-    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(aa, bb, c);
-#else
-    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
-#endif
+typedef short ds4_op __attribute__((ext_vector_type(8)));
+constexpr int kAttnOpN = 8;
+__device__ __forceinline__ ds4_f8 attn_wmma(ds4_op a, ds4_op b, ds4_f8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
 }
+#else
+typedef short ds4_op __attribute__((ext_vector_type(16)));
+constexpr int kAttnOpN = 16;
+__device__ __forceinline__ ds4_f8 attn_wmma(ds4_op a, ds4_op b, ds4_f8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+}
+#endif
 __device__ __forceinline__ int attn_wmma_row(int i, int hi) {
 #if defined(__GFX12__)
     return 8 * hi + i;
@@ -2419,14 +2445,15 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
     float* pr = pr_[g];
     float *m_run = m_run_[g], *den = den_[g], *tsc = tsc_[g];
     const int lane = lt & 31, wp = lt >> 5, m16 = lane & 15, hi = lane >> 4;
-    ds4_s16 qa[4], qb[4];   // A of the dots: head hb + m16, dimensions wp * 64 + kk * 16 .. + 15
+    const int k0 = (kAttnOpN == 8) ? (hi * 8) : 0;
+    ds4_op qa[4], qb[4];   // A of the dots: gfx12 holds only its 8 halves [k0..k0+8) (half VGPRs & LDS reads)
     {
         const float* qh = q + ((size_t) t * heads + hb + m16) * d + wp * 64;
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk)
 #pragma unroll
-            for (int e = 0; e < 16; ++e) {
-                const float v = qh[kk * 16 + e];
+            for (int e = 0; e < kAttnOpN; ++e) {
+                const float v = qh[kk * 16 + k0 + e];
                 const uint16_t h = f2bf_rn(v);
                 qa[kk][e] = (short) h;
                 qb[kk][e] = (short) f2bf_rn(v - bf16f(h));
@@ -2499,15 +2526,25 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
         }
         ds4_f8 s = {};
 #pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {   // B: row m16, dimensions wp * 64 + kk * 16 .. + 15
-            const uint4* kr = (const uint4*) (tile + m16 * DS + wp * 64 + kk * 16);
-            const uint4 x0 = kr[0], x1 = kr[1];
-            const uint32_t w[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-            ds4_s16 kb;
+        for (int kk = 0; kk < 4; ++kk) {   // B: row m16, dimensions wp * 64 + kk * 16 + k0 .. + kAttnOpN
+            ds4_op kb;
+            if constexpr (kAttnOpN == 8) {
+                const uint4 x0 = *(const uint4*) (tile + m16 * DS + wp * 64 + kk * 16 + k0);
+                const uint32_t w[4] = {x0.x, x0.y, x0.z, x0.w};
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                kb[2 * e] = (short) (w[e] & 0xffffu);
-                kb[2 * e + 1] = (short) (w[e] >> 16);
+                for (int e = 0; e < 4; ++e) {
+                    kb[2 * e] = (short) (w[e] & 0xffffu);
+                    kb[2 * e + 1] = (short) (w[e] >> 16);
+                }
+            } else {
+                const uint4* kr = (const uint4*) (tile + m16 * DS + wp * 64 + kk * 16);
+                const uint4 x0 = kr[0], x1 = kr[1];
+                const uint32_t w[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    kb[2 * e] = (short) (w[e] & 0xffffu);
+                    kb[2 * e + 1] = (short) (w[e] >> 16);
+                }
             }
             s = attn_wmma(qa[kk], kb, s);
             s = attn_wmma(qb[kk], kb, s);
@@ -2522,13 +2559,11 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
             for (int w = 0; w < kThreads / 32; ++w) v += sp[w][e];
             v = r < n ? v * scale : -INFINITY;
             float mx = v;
-#pragma unroll
-            for (int k = 8; k >= 1; k >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, k));
+            mx = fmaxf(mx, maya_lane_xor<8>(mx)); mx = fmaxf(mx, maya_lane_xor<4>(mx)); mx = fmaxf(mx, maya_lane_xor<2>(mx)); mx = fmaxf(mx, maya_lane_xor<1>(mx));
             const float m_old = m_run[h], m_new = fmaxf(m_old, mx);
             const float p = r < n ? expf(v - m_new) : 0.0f;
             float sum = p;
-#pragma unroll
-            for (int k = 8; k >= 1; k >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, k);
+            sum += maya_lane_xor<8>(sum); sum += maya_lane_xor<4>(sum); sum += maya_lane_xor<2>(sum); sum += maya_lane_xor<1>(sum);
             pr[h * PS + r] = p;
             if (r == 0) {   // (the head's 16 lanes read m_run above, in this same instruction stream)
                 const float ts = expf(m_old - m_new);
@@ -2538,10 +2573,10 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
             }
         }
         sync();
-        ds4_s16 pa, pb;   // A of the weighted sums: head m16's probabilities of the tile's rows
+        ds4_op pa, pb;   // A of the weighted sums: head m16's probabilities (gfx12: only its 8 rows [k0..k0+8))
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const float p = pr[m16 * PS + r];
+        for (int r = 0; r < kAttnOpN; ++r) {
+            const float p = pr[m16 * PS + k0 + r];
             const uint16_t h = f2bf_rn(p);
             pa[r] = (short) h;
             pb[r] = (short) f2bf_rn(p - bf16f(h));
@@ -2551,9 +2586,9 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
 #pragma unroll
             for (int i = 0; i < 8; ++i) acc[nt][i] *= tsc[attn_wmma_row(i, hi)];
             const uint16_t* vc = tile + wp * 64 + nt * 16 + m16;
-            ds4_s16 vb;
+            ds4_op vb;
 #pragma unroll
-            for (int r = 0; r < R; ++r) vb[r] = (short) vc[r * DS];
+            for (int r = 0; r < kAttnOpN; ++r) vb[r] = (short) vc[(k0 + r) * DS];
             acc[nt] = attn_wmma(pa, vb, acc[nt]);
             acc[nt] = attn_wmma(pb, vb, acc[nt]);
         }
@@ -3079,6 +3114,8 @@ __global__ void markov_pick_kernel(const unsigned* slots, int nm, unsigned seq, 
         while ((int) (*(volatile const unsigned*) (slots + (size_t) threadIdx.x * 4 + 2) - seq) < 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             __nanosleep(32);
+#elif defined(MAYA_USE_HIP) && !defined(DS4_HIP_NO_SLEEP) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+            __builtin_amdgcn_s_sleep(1);
 #endif
         }
         sv[threadIdx.x] = __uint_as_float(*(volatile const unsigned*) (slots + (size_t) threadIdx.x * 4));
@@ -3543,6 +3580,8 @@ __global__ void wait_seq_kernel(const unsigned* seq_ptr, unsigned seq) {
     while (*(volatile const unsigned*) seq_ptr != seq) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         __nanosleep(200);
+#elif defined(MAYA_USE_HIP) && !defined(DS4_HIP_NO_SLEEP) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+        __builtin_amdgcn_s_sleep(2);
 #endif
     }
     __threadfence_system();
@@ -3598,6 +3637,8 @@ __global__ void __launch_bounds__(256) helper_take_kernel(const Req* req, unsign
         while ((int) ((v = *(volatile const unsigned*) &req->seq) - seq) < 0 && *(volatile const unsigned*) quit == 0u) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             __nanosleep(200);
+#elif defined(MAYA_USE_HIP) && !defined(DS4_HIP_NO_SLEEP) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+            __builtin_amdgcn_s_sleep(2);
 #endif
         }
         __threadfence_system();
@@ -3685,26 +3726,52 @@ __global__ void __launch_bounds__(kThreads) xfer_put_kernel(const Xfer x, unsign
     }
 }
 
-__device__ __forceinline__ void wait_at_least(const unsigned* flag, unsigned seq) {
+// the same wait, with the sleep length a compile-time choice: a lone waiter (wait_flags_kernel: one wave) can sleep
+// much longer per poll - fewer PCIe flag reads, less spin power - for well under a microsecond of extra wakeup latency
+template <int SLEEP = 2>
+__device__ __forceinline__ void wait_at_least_s(const unsigned* flag, unsigned seq) {
     while ((int) (*(volatile const unsigned*) flag - seq) < 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         __nanosleep(100);
+#elif defined(MAYA_USE_HIP) && !defined(DS4_HIP_NO_SLEEP) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+        __builtin_amdgcn_s_sleep(SLEEP);
 #endif
     }
 }
+__device__ __forceinline__ void wait_at_least(const unsigned* flag, unsigned seq) {
+    wait_at_least_s<2>(flag, seq);
+}
 
+__device__ unsigned long long g_xfer_bytes = 0, g_xfer_wait = 0, g_xfer_copy = 0;
 __global__ void __launch_bounds__(kThreads) xfer_get_kernel(const Xfer x, const unsigned* flag, unsigned seq) {
     pdl_wait();
+    unsigned long long t0 = x.trace ? clock64() : 0, t1 = 0;
     if (threadIdx.x == 0) wait_at_least(flag, seq);
     __syncthreads();
+    t1 = x.trace ? clock64() : 0;
     pdl_trigger();   // (after the wait, as wait_seq_kernel's)
+    xfer_copy(x, true);
+    if (x.trace && blockIdx.x == 0 && threadIdx.x == 0) {
+        unsigned long long t2 = clock64(), b = 0;
+        for (int i = 0; i < x.n; ++i) b += x.bytes[i];
+        atomicAdd(&g_xfer_bytes, b);
+        atomicAdd(&g_xfer_wait, t1 - t0);
+        atomicAdd(&g_xfer_copy, t2 - t1);
+    }
+}
+
+// the payload half of xfer_get, the wait done by wait_flags_kernel in the launch before it: no block spins on a
+// flag here, so none of the copy blocks sit on the multiprocessors polling PCIe
+__global__ void __launch_bounds__(kThreads) xfer_copy_only_kernel(const Xfer x) {
+    pdl_wait();
+    pdl_trigger();
     xfer_copy(x, true);
 }
 
 __global__ void wait_flags_kernel(const unsigned* flags, int n, int stride, unsigned seq) {
     pdl_wait();
     if (threadIdx.x != 0) return;
-    for (int i = 0; i < n; ++i) wait_at_least(flags + (size_t) i * stride, seq);
+    for (int i = 0; i < n; ++i) wait_at_least_s<8>(flags + (size_t) i * stride, seq);
     __threadfence_system();
     pdl_trigger();   // (after the wait, as wait_seq_kernel's)
 }
@@ -4311,6 +4378,69 @@ bool pdl_on() {
 #endif
 }
 
+#if defined(MAYA_USE_HIP)
+namespace {
+// ROCm 10.0 hardware AQL stream memory wait (hipStreamWaitValue32): the command processor polls the flag, so no wave
+// sits on the CU spinning and none of the copy blocks is launched into a wait (the host-mapped hand-offs: GPU 1..4
+// waiting for GPU 0 held gpu_busy_percent at ~96% and burned spin power).  Probed on ROCm 10.0 + gfx1201 before this
+// was wired in: hipDeviceAttributeCanUseStreamWaitValue == 1; hipHostGetDevicePointer of a flag in
+// hipHostMalloc(hipHostMallocMapped | hipHostMallocPortable) memory is the host pointer itself (unified addressing);
+// hipStreamWaitValue32 takes the host pointer and the device pointer alike; a host store (*(volatile unsigned*) p =
+// seq) and a GPU kernel store both unblock the stream (0.06-0.15 ms); and the kernel behind the wait reads the payload
+// the writer left in host memory coherently (plain loads and ld_fresh loads both - xfer_copy_only_kernel reads as before).
+bool aql_wait_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("DS4_XFER_AQL_WAIT");
+        if (v == nullptr) v = std::getenv("MAYA_DS4_XFER_AQL_WAIT");
+        if (v != nullptr) return maya::platform::env_switch_value(v);   // (0: the spin kernels, for a clean A/B)
+        int can = 0, dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess) return false;
+        if (hipDeviceGetAttribute(&can, hipDeviceAttributeCanUseStreamWaitValue, dev) != hipSuccess) {
+            (void) hipGetLastError();
+            return false;
+        }
+        return can == 1;
+    }();
+    return on;
+}
+// the flag as the engine polls it, or nullptr when it is not host-mapped memory (a device address is not one the host
+// reads: that flag keeps its spin kernel).  The mapping is asked once per flag - on this runtime it is the flag itself.
+void* aql_flag_ptr(const unsigned* flag) {
+    static thread_local const unsigned* seen = nullptr;
+    static thread_local void* mapped = nullptr;
+    if (flag == seen) return mapped;
+    void* p = nullptr;
+    if (hipHostGetDevicePointer(&p, const_cast<unsigned*>(flag), 0) != hipSuccess || p == nullptr) {
+        (void) hipGetLastError();
+        p = nullptr;
+    }
+    seen = flag, mapped = p;
+    return p;
+}
+// the stream waits for the flag itself: true once the wait is queued (or the flag is already there), false when the
+// engine refused it - the caller then launches wait_flags_kernel / wait_seq_kernel as before
+bool aql_wait_32(const unsigned* flag, unsigned seq, cudaStream_t s) {
+    if (flag == nullptr || s == nullptr || !aql_wait_on()) return false;
+    void* p = aql_flag_ptr(flag);
+    if (p == nullptr) return false;
+    // (the engine compares unsigned (ptr & mask >= value); the spin kernels compare signed, which is wrap-safe.  seq
+    //  wraps only after 2^32 hand-offs, but a flag left from the far side of the wrap is unsigned greater than seq
+    //  while still behind it, and the engine would pass at once: read the flag and keep the signed order)
+    const unsigned v = *(volatile const unsigned*) flag;
+    if ((int) (v - seq) >= 0) return true;   // (already there: no wait command, and nothing to spin on)
+    if (v > seq) return false;               // (wrap between the flag and seq: the signed order is the true one)
+    if (hipStreamWaitValue32(s, p, seq, hipStreamWaitValueGte, 0xFFFFFFFFu) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "ds4: ROCm 10 hardware AQL hipStreamWaitValue32 active (DS4_XFER_AQL_WAIT=1)\n");
+    return true;
+}
+}  // namespace
+#endif
+
 // MAYA_DS4_RESIDENT_SKIP_W / MAYA_DS4_RESIDENT_TOPK (MAYA_ names alias them), read once; 0 = off
 namespace {
 struct ResidentSkip {
@@ -4332,7 +4462,10 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
                    unsigned vl, int na0, int na1, Resp* resp, int* cpu_any, const unsigned* host_done,
-                   unsigned* count) {
+                   unsigned* count, const int* tok) {
+    if (req != nullptr) {
+        for (int t = 0; t < kWin; ++t) req->tok[t] = (tok != nullptr && t < T) ? tok[t] : -1;
+    }
     if (req == nullptr || host_done == nullptr) resp = nullptr;
     if (resp == nullptr) cpu_any = nullptr;
     const ResidentSkip rs = resident_skip();
@@ -4367,7 +4500,12 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
     publish_kernel<<<1, 1, 0, s>>>(a.req, a.T, a.seq, a.na0, a.na1, nullptr, nullptr, nullptr);
     return cudaGetLastError() == cudaSuccess;
 }
-void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s) { pdl_launch(wait_seq_kernel, 1, 32, 0, s, seq_ptr, seq); }
+void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s) {
+#if defined(MAYA_USE_HIP)
+    if (aql_wait_32(seq_ptr, seq, s)) return;   // (0 active waves: the stream itself waits for the seq)
+#endif
+    pdl_launch(wait_seq_kernel, 1, 32, 0, s, seq_ptr, seq);
+}
 void wait_seq_pf(const unsigned* seq_ptr, unsigned seq, const PfSet& pf, unsigned* stop, unsigned tok, int blocks,
                  cudaStream_t s) {
     pdl_launch(wait_seq_pf_kernel, 1 + std::max(1, blocks), 256, 0, s, seq_ptr, seq, pf, stop, tok);
@@ -4482,8 +4620,8 @@ void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, 
                iters, hc_eps, pre, post, comb);
 }
 void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
-                 cudaStream_t s) {
-    pdl_launch(hc_pre_norm_kernel, T, 1024, 0, s, h, mix, w, dim, hc, eps, x);
+                 cudaStream_t s, int8_t* q, float* qd) {
+    pdl_launch(hc_pre_norm_kernel, T, 1024, 0, s, h, mix, w, dim, hc, eps, x, q, qd);
 }
 void hc_post(const float* y, const float* res, const float* post, const float* comb, int dim, int hc, int T,
              float* out, cudaStream_t s) {
@@ -5174,7 +5312,7 @@ static int attn_wmma_mode(int heads, int T) {
         int v = known[dev].load(std::memory_order_relaxed);
         if (v == 0) {
             cudaDeviceProp p{};
-            v = cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0 ? 2 : 1;
+            v = cudaGetDeviceProperties(&p, dev) == cudaSuccess && (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || std::strncmp(p.gcnArchName, "gfx12", 5) == 0) ? 2 : 1;
             known[dev].store(v, std::memory_order_relaxed);
         }
         mode = v == 2 ? (T >= kAttnShareT ? 4 : 1) : 0;
@@ -5428,8 +5566,32 @@ void combine(const float* ed, const float* cpu, const float* sh, const Combine& 
     pdl_launch(combine_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, ed, cpu, sh, c, dim, out);
 }
 
+static bool xfer_trace_on() {
+    static const bool on = maya::platform::env_switch("DS4_XFER_TRACE");
+    return on;
+}
+// DS4_XFER_SPLIT_WAIT: xfer_get's wait, then its copy, as two launches (wait_flags_kernel's one wave spins, the copy
+// blocks never do).  Default on where the spin costs power and PCIe reads (HIP); off on CUDA unless set to 1; "0" is a
+// clean A/B of the one-launch xfer_get_kernel.
+static bool xfer_split_wait_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("DS4_XFER_SPLIT_WAIT");
+        if (v == nullptr) v = std::getenv("MAYA_DS4_XFER_SPLIT_WAIT");
+        if (v != nullptr) return maya::platform::env_switch_value(v);
+#if defined(MAYA_USE_HIP)
+        return true;
+#else
+        return false;   // (CUDA: the host-mapped get is not the decode hot path's spin)
+#endif
+    }();
+    return on;
+}
 void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s) {
     const size_t total = xfer_units(x);
+    if (xfer_trace_on()) {
+        size_t b = 0; for (int i = 0; i < x.n; ++i) b += x.bytes[i];
+        std::fprintf(stderr, "ds4 xfer_put seq=%u segs=%d bytes=%zu units=%zu\n", seq, x.n, b, total);
+    }
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
     pdl_launch(xfer_put_kernel, blocks, kThreads, 0, s, x, flag, seq, cnt);
     // (another GPU, or the host, waits for this flag: on Windows the put must not sit in the queue - #303: two RTX 3080s
@@ -5452,11 +5614,52 @@ void win_submit(cudaStream_t s) {
 }
 void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s) {
     const size_t total = xfer_units(x);
+    const bool tr = xfer_trace_on();
+    if (tr) {
+        size_t b = 0; for (int i = 0; i < x.n; ++i) b += x.bytes[i];
+        std::fprintf(stderr, "ds4 xfer_get seq=%u segs=%d bytes=%zu units=%zu\n", seq, x.n, b, total);
+    }
+    Xfer y = x; y.trace = tr ? 1 : 0;
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
-    pdl_launch(xfer_get_kernel, blocks, kThreads, 0, s, x, flag, seq);
+    // (wait_flags_kernel fences the flag's payload system-wide before its pdl_trigger, so the copy blocks may read)
+    if (flag != nullptr && !tr) {
+#if defined(MAYA_USE_HIP)
+        if (aql_wait_32(flag, seq, s)) {   // (the stream waits in the command processor: 0 active waves)
+            pdl_launch(xfer_copy_only_kernel, blocks, kThreads, 0, s, y);
+            return;
+        }
+#endif
+        if (xfer_split_wait_on() && blocks > 1) {
+            pdl_launch(wait_flags_kernel, 1, 32, 0, s, flag, 1, 1, seq);
+            pdl_launch(xfer_copy_only_kernel, blocks, kThreads, 0, s, y);
+            return;
+        }
+    }
+    pdl_launch(xfer_get_kernel, blocks, kThreads, 0, s, y, flag, seq);
+}
+void xfer_trace_report() {
+    (void) cudaDeviceSynchronize();
+    unsigned long long b = 0, w = 0, c = 0;
+    (void) cudaMemcpyFromSymbol(&b, g_xfer_bytes, sizeof(b));
+    (void) cudaMemcpyFromSymbol(&w, g_xfer_wait, sizeof(w));
+    (void) cudaMemcpyFromSymbol(&c, g_xfer_copy, sizeof(c));
+    if (!b) return;
+    std::fprintf(stderr, "ds4 xfer timing: bytes=%llu devwait_cycles=%llu copy_cycles=%llu\n", b, w, c);
+    unsigned long long z = 0;
+    (void) cudaMemcpyToSymbol(g_xfer_bytes, &z, sizeof(z));
+    (void) cudaMemcpyToSymbol(g_xfer_wait, &z, sizeof(z));
+    (void) cudaMemcpyToSymbol(g_xfer_copy, &z, sizeof(z));
 }
 void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s) {
-    if (n > 0) pdl_launch(wait_flags_kernel, 1, 32, 0, s, flags, n, stride, seq);
+    if (n <= 0) return;
+#if defined(MAYA_USE_HIP)
+    if (aql_wait_on()) {   // (every flag on the stream itself: no wave spins through the list)
+        bool all = true;
+        for (int i = 0; i < n && all; ++i) all = aql_wait_32(flags + (size_t) i * stride, seq, s);
+        if (all) return;
+    }
+#endif
+    pdl_launch(wait_flags_kernel, 1, 32, 0, s, flags, n, stride, seq);
 }
 void set_flag(unsigned* flag, unsigned v, cudaStream_t s) {
     pdl_launch(set_flag_kernel, 1, 1, 0, s, flag, v);

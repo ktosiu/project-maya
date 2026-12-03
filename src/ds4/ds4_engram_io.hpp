@@ -42,26 +42,66 @@ inline int64_t now_ns() {
 
 /// Rows already fetched: key -> `bytes` of payload, at most `cap` rows (grown on demand in blocks), clock eviction.
 /// Not thread-safe (the caller locks).
+// #63: Two-tier In-RAM Engram Cache:
+//   - Tier 0 (Pinned Hot-Token Bigram Cache): dedicated anonymous RAM slots (hot_cap_, default >=65536 rows covering
+//     top 16K+ coding/English bigrams) immune to long-prompt scan pollution, auto-promoted on >=3 hits, with optional
+//     save/load persistence (DS4_ENGRAM_HOT_FILE) across restarts!
+//   - Tier 1 (Main Clock Cache): large bounded anonymous RAM cache (cap_) absorbing long-prompt scans.
 class EgRowCache {
 public:
-    void init(size_t cap, size_t bytes) {
+    static constexpr uint64_t kHotMagic = 0x01544f4847453444ull;   // "D4EGHOT"
+    static constexpr uint8_t kPromoteHits = 3;
+
+    void init(size_t cap, size_t bytes, size_t hot_cap = 0) {
         cap_ = cap;
         bytes_ = bytes;
+        if (hot_cap == 0 && cap > 0) {
+            const char* eh = std::getenv("DS4_ENGRAM_HOT_ROWS");
+            const size_t def_hot = eh ? (size_t) std::strtoull(eh, nullptr, 10) : 65536u;
+            hot_cap_ = std::min(def_hot, std::max<size_t>(16384u, cap / 4));
+        } else {
+            hot_cap_ = hot_cap;
+        }
         map_.reserve(std::min<size_t>(cap, 1u << 20));
+        if (hot_cap_ > 0) hot_map_.reserve(std::min<size_t>(hot_cap_, 1u << 18));
     }
-    size_t capacity() const { return cap_; }
-    size_t size() const { return keys_.size(); }
+    size_t capacity() const { return cap_ + hot_cap_; }
+    size_t size() const { return keys_.size() + hot_keys_.size(); }
+    size_t hot_size() const { return hot_keys_.size(); }
+    size_t hot_capacity() const { return hot_cap_; }
+    size_t hot_hits() const { return hot_hits_; }
     size_t row_bytes() const { return bytes_; }
-    /// The row's payload, or nullptr (a hit marks it recently used).
+
+    /// The row's payload, or nullptr (checks pinned hot L0 tier first; promotes recurring rows at >=3 hits).
     const uint8_t* find(uint64_t key) {
+        if (!hot_map_.empty()) {
+            const auto hit = hot_map_.find(key);
+            if (hit != hot_map_.end()) {
+                const uint32_t hs = hit->second;
+                if (hot_freq_[hs] < 0xffffffffu) ++hot_freq_[hs];
+                ++hot_hits_;
+                return hot_at(hs);
+            }
+        }
         const auto it = map_.find(key);
         if (it == map_.end()) return nullptr;
-        ref_[it->second] = 1;
-        return at(it->second);
+        const uint32_t s = it->second;
+        ref_[s] = 1;
+        if (freq_[s] < 255) ++freq_[s];
+        const uint8_t* ptr = at(s);
+        if (hot_cap_ > 0 && freq_[s] >= kPromoteHits) {
+            promote_hot(key, ptr, freq_[s]);
+        }
+        return ptr;
     }
+
     /// Room for key's payload (the caller fills it): a new slot while below capacity, else the clock's victim.
     uint8_t* put(uint64_t key) {
         if (cap_ == 0 || bytes_ == 0) return nullptr;
+        if (!hot_map_.empty()) {
+            const auto hit = hot_map_.find(key);
+            if (hit != hot_map_.end()) return hot_at(hit->second);
+        }
         const auto it = map_.find(key);
         if (it != map_.end()) return at(it->second);
         uint32_t s;
@@ -70,8 +110,9 @@ public:
             if (s % kBlock == 0) blocks_.emplace_back(new uint8_t[(size_t) kBlock * bytes_]);
             keys_.push_back(key);
             ref_.push_back(0);
+            freq_.push_back(1);
         } else {
-            while (ref_[hand_]) {   // (a second chance for rows used since the hand last passed)
+            while (ref_[hand_]) {
                 ref_[hand_] = 0;
                 hand_ = (hand_ + 1) % (uint32_t) cap_;
             }
@@ -80,20 +121,101 @@ public:
             map_.erase(keys_[s]);
             keys_[s] = key;
             ref_[s] = 0;
+            freq_[s] = 1;
         }
         map_.emplace(key, s);
         return at(s);
     }
 
+    /// Persist pinned hot-token Engram rows to NVMe so restarts start warm (#63).
+    size_t save_hot(const std::string& path) const {
+        if (path.empty() || hot_keys_.empty() || bytes_ == 0) return 0;
+        const std::string tmp = path + ".tmp";
+        std::FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (!f) return 0;
+        const uint64_t hdr[3] = {kHotMagic, (uint64_t) hot_keys_.size(), (uint64_t) bytes_};
+        bool ok = std::fwrite(hdr, 8, 3, f) == 3;
+        for (size_t i = 0; ok && i < hot_keys_.size(); ++i) {
+            const uint64_t k = hot_keys_[i];
+            const uint32_t fr = hot_freq_[i];
+            ok = std::fwrite(&k, 8, 1, f) == 1 && std::fwrite(&fr, 4, 1, f) == 1 &&
+                 std::fwrite(hot_at((uint32_t) i), 1, bytes_, f) == bytes_;
+        }
+        std::fclose(f);
+        if (!ok) { std::remove(tmp.c_str()); return 0; }
+        std::rename(tmp.c_str(), path.c_str());
+        return hot_keys_.size();
+    }
+
+    /// Reload persisted hot-token Engram rows into pinned L0 RAM on startup (#63).
+    size_t load_hot(const std::string& path) {
+        if (path.empty() || hot_cap_ == 0 || bytes_ == 0) return 0;
+        std::FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return 0;
+        uint64_t hdr[3] = {};
+        if (std::fread(hdr, 8, 3, f) != 3 || hdr[0] != kHotMagic || hdr[2] != (uint64_t) bytes_) {
+            std::fclose(f);
+            return 0;
+        }
+        const size_t n = std::min<size_t>((size_t) hdr[1], hot_cap_);
+        std::vector<uint8_t> tmp(bytes_);
+        size_t loaded = 0;
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t k = 0;
+            uint32_t fr = 0;
+            if (std::fread(&k, 8, 1, f) != 1 || std::fread(&fr, 4, 1, f) != 1 ||
+                std::fread(tmp.data(), 1, bytes_, f) != bytes_)
+                break;
+            promote_hot(k, tmp.data(), std::max<uint32_t>(fr, kPromoteHits));
+            ++loaded;
+        }
+        std::fclose(f);
+        return loaded;
+    }
+
 private:
+    void promote_hot(uint64_t key, const uint8_t* data, uint32_t init_freq) {
+        if (hot_cap_ == 0 || bytes_ == 0 || hot_map_.count(key)) return;
+        uint32_t s;
+        if (hot_keys_.size() < hot_cap_) {
+            s = (uint32_t) hot_keys_.size();
+            if (s % kBlock == 0) hot_blocks_.emplace_back(new uint8_t[(size_t) kBlock * bytes_]);
+            hot_keys_.push_back(key);
+            hot_freq_.push_back(init_freq);
+        } else {
+            // Sample 16 slots round-robin for lowest frequency (O(1) approximate LFU eviction)
+            uint32_t best = hot_hand_;
+            uint32_t best_f = hot_freq_[best];
+            for (int k = 1; k < 16; ++k) {
+                const uint32_t cand = (hot_hand_ + (uint32_t) k) % (uint32_t) hot_cap_;
+                if (hot_freq_[cand] < best_f) { best = cand; best_f = hot_freq_[cand]; }
+            }
+            hot_hand_ = (hot_hand_ + 16u) % (uint32_t) hot_cap_;
+            if (best_f > init_freq) return;   // existing hot slots are strictly hotter
+            s = best;
+            hot_map_.erase(hot_keys_[s]);
+            hot_keys_[s] = key;
+            hot_freq_[s] = init_freq;
+        }
+        std::memcpy(hot_at(s), data, bytes_);
+        hot_map_.emplace(key, s);
+    }
+
     static constexpr uint32_t kBlock = 4096;
     uint8_t* at(uint32_t s) { return blocks_[s / kBlock].get() + (size_t) (s % kBlock) * bytes_; }
-    size_t cap_ = 0, bytes_ = 0;
-    uint32_t hand_ = 0;
+    uint8_t* hot_at(uint32_t s) const { return hot_blocks_[s / kBlock].get() + (size_t) (s % kBlock) * bytes_; }
+    size_t cap_ = 0, hot_cap_ = 0, bytes_ = 0;
+    uint32_t hand_ = 0, hot_hand_ = 0;
+    size_t hot_hits_ = 0;
     std::unordered_map<uint64_t, uint32_t> map_;
     std::vector<uint64_t> keys_;
     std::vector<uint8_t> ref_;
+    std::vector<uint8_t> freq_;
     std::vector<std::unique_ptr<uint8_t[]>> blocks_;
+    std::unordered_map<uint64_t, uint32_t> hot_map_;
+    std::vector<uint64_t> hot_keys_;
+    std::vector<uint32_t> hot_freq_;
+    std::vector<std::unique_ptr<uint8_t[]>> hot_blocks_;
 };
 
 /// One row to fetch: its codes to dst, its scales to scales.  mx8: n bytes at off of a file, [scale, 32 codes] blocks

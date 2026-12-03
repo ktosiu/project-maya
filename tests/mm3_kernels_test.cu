@@ -467,6 +467,245 @@ int main() {
         cudaFree(d_tab);
         check(ok, "the host's plan, weights, profile counts and window grouping, value for value");
     }
+    // ---- plan_publish: the exact plan and the async device-to-host routing mailbox
+    std::printf("plan_publish (the async routing mailbox)\n");
+    {
+        const int E = 128, dim = k::kMboxDim;
+        const size_t P = (size_t) k::kMboxWin * k::kMboxK;
+        std::uniform_int_distribution<int> pick(0, E - 1);
+        std::uniform_real_distribution<float> uw(0.01f, 1.0f);
+        std::vector<unsigned long long> tab((size_t) E);
+        for (int e = 0; e < E; ++e)
+            tab[(size_t) e] = 0x7f0000000000ull + (unsigned long long) ((e * 37) % E) * 0x2a00000ull;
+        unsigned long long* d_tab = dev(tab);
+        bool ok = true;
+        const float scale = 2.0f;
+        // (a) no CPU-lane miss: the plan and grouping are plan_dev's bits; the GPU publishes and self-answers
+        {
+            const int T = 16, K = 8;
+            const unsigned seq = 5u;
+            std::vector<int> top((size_t) T * K);
+            std::vector<float> w((size_t) T * K), x((size_t) T * dim);
+            for (int t = 0; t < T; ++t)
+                for (int i = 0; i < K; ++i) {
+                    int e;
+                    bool dup;
+                    do {
+                        e = pick(rng);
+                        dup = false;
+                        for (int j = 0; j < i; ++j) dup |= top[(size_t) t * K + j] == e;
+                    } while (dup);
+                    top[(size_t) t * K + i] = e;
+                    w[(size_t) t * K + i] = uw(rng);
+                }
+            for (float& v : x) v = nd(rng);
+
+            k::MboxReq* req = nullptr;
+            k::MboxResp* resp = nullptr;
+            unsigned* host_done = nullptr;
+            cudaHostAlloc((void**) &req, sizeof(*req), cudaHostAllocMapped);
+            cudaHostAlloc((void**) &resp, sizeof(*resp), cudaHostAllocMapped);
+            cudaHostAlloc((void**) &host_done, sizeof(unsigned), cudaHostAllocMapped);
+            std::memset(req, 0xA5, sizeof(*req));
+            std::memset(resp, 0xA5, sizeof(*resp));
+            *host_done = 0u;
+
+            int* d_top = dev(top);
+            float *d_w = dev(w), *d_x = dev(x);
+            unsigned long long *d_pp0 = nullptr, *d_gp0 = nullptr, *d_pp1 = nullptr, *d_gp1 = nullptr;
+            float *d_pw0 = nullptr, *d_pw1 = nullptr;
+            int *d_gs0 = nullptr, *d_ge0 = nullptr, *d_ng0 = nullptr;
+            int *d_gs1 = nullptr, *d_ge1 = nullptr, *d_ng1 = nullptr;
+            unsigned *d_cnt0 = nullptr, *d_cnt1 = nullptr;
+            cudaMalloc(&d_pp0, P * sizeof(unsigned long long));
+            cudaMalloc(&d_pp1, P * sizeof(unsigned long long));
+            cudaMalloc(&d_gp0, P * sizeof(unsigned long long));
+            cudaMalloc(&d_gp1, P * sizeof(unsigned long long));
+            cudaMalloc(&d_pw0, P * sizeof(float));
+            cudaMalloc(&d_pw1, P * sizeof(float));
+            cudaMalloc(&d_gs0, (P + 1) * sizeof(int));
+            cudaMalloc(&d_gs1, (P + 1) * sizeof(int));
+            cudaMalloc(&d_ge0, P * sizeof(int));
+            cudaMalloc(&d_ge1, P * sizeof(int));
+            cudaMalloc(&d_ng0, sizeof(int));
+            cudaMalloc(&d_ng1, sizeof(int));
+            cudaMalloc(&d_cnt0, (size_t) E * sizeof(unsigned));
+            cudaMalloc(&d_cnt1, (size_t) E * sizeof(unsigned));
+            cudaMemset(d_cnt0, 0, (size_t) E * sizeof(unsigned));
+            cudaMemset(d_cnt1, 0, (size_t) E * sizeof(unsigned));
+
+            ok &= k::plan_dev(d_top, d_w, T, K, d_tab, scale, d_pp0, d_pw0, d_cnt0, d_gp0, d_gs0, d_ge0, d_ng0, 0);
+            ok &= k::plan_publish(d_top, d_w, d_x, T, K, dim, d_tab, scale, d_pp1, d_pw1, d_cnt1, d_gp1, d_gs1,
+                                  d_ge1, d_ng1, req, resp, host_done, seq, 0);
+            ok &= cudaDeviceSynchronize() == cudaSuccess;
+
+            const auto hpp0 = host(d_pp0, (size_t) T * 8), hpp1 = host(d_pp1, (size_t) T * 8);
+            const auto hpw0 = host(d_pw0, (size_t) T * 8), hpw1 = host(d_pw1, (size_t) T * 8);
+            const auto hcnt0 = host(d_cnt0, (size_t) E), hcnt1 = host(d_cnt1, (size_t) E);
+            ok &= hpp0 == hpp1;
+            ok &= std::memcmp(hpw0.data(), hpw1.data(), hpw0.size() * sizeof(float)) == 0;
+            ok &= hcnt0 == hcnt1;
+            const auto hng0 = host(d_ng0, 1), hng1 = host(d_ng1, 1);
+            ok &= hng0 == hng1 && hng1[0] >= 0 && hng1[0] <= (int) P;
+            if (hng1[0] >= 0 && hng1[0] <= (int) P) {
+                const auto hgs0 = host(d_gs0, (size_t) hng0[0] + 1);
+                const auto hgs1 = host(d_gs1, (size_t) hng1[0] + 1);
+                ok &= hgs0 == hgs1;
+                if (hgs0.back() >= 0 && hgs0.back() <= (int) P && hgs0.back() == hgs1.back()) {
+                    const auto hgp0 = host(d_gp0, (size_t) hng0[0]);
+                    const auto hgp1 = host(d_gp1, (size_t) hng1[0]);
+                    const auto hge0 = host(d_ge0, (size_t) hgs0.back());
+                    const auto hge1 = host(d_ge1, (size_t) hgs1.back());
+                    ok &= hgp0 == hgp1 && hge0 == hge1;
+                } else {
+                    ok = false;
+                }
+            } else {
+                ok = false;
+            }
+
+            ok &= req->seq == seq && req->T == T && req->K == K && req->dim == dim && req->has_miss == 0;
+            bool same_req = true;
+            for (int t = 0; t < T; ++t)
+                for (int i = 0; i < K; ++i) {
+                    same_req &= req->top[t][i] == top[(size_t) t * K + i];
+                    same_req &= std::memcmp(&req->w[t][i], &w[(size_t) t * K + i], sizeof(float)) == 0;
+                }
+            ok &= same_req;
+            const std::vector<unsigned char> untouched((size_t) T * dim * sizeof(float), 0xA5);
+            ok &= std::memcmp(req->x, untouched.data(), untouched.size()) == 0;   // (x copied only on a miss)
+
+            ok &= resp->seq == seq;
+            for (int t = 0; t < T; ++t) ok &= resp->cpu[t] == 0;
+            check(ok, "0 misses: plan_dev's bits, req published, resp self-answered");
+            ok = true;
+
+            for (void* p : {(void*) d_top, (void*) d_w, (void*) d_x, (void*) d_pp0, (void*) d_pp1, (void*) d_gp0,
+                            (void*) d_gp1, (void*) d_pw0, (void*) d_pw1, (void*) d_gs0, (void*) d_gs1,
+                            (void*) d_ge0, (void*) d_ge1, (void*) d_ng0, (void*) d_ng1, (void*) d_cnt0,
+                            (void*) d_cnt1})
+                cudaFree(p);
+            cudaFreeHost(req);
+            cudaFreeHost(resp);
+            cudaFreeHost(host_done);
+        }
+        // (b) mixed VRAM + CPU misses: zero-pointer experts leave the grouping, x is copied, resp is not self-answered
+        {
+            const int T = 5, K = 6;
+            const unsigned seq = 9u;
+            tab[1] = tab[3] = tab[7] = 0ull;
+            cudaMemcpy(d_tab, tab.data(), tab.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice);
+            std::vector<int> top((size_t) T * K);
+            std::vector<float> w((size_t) T * K), x((size_t) T * dim);
+            for (int t = 0; t < T; ++t)
+                for (int i = 0; i < K; ++i) {
+                    top[(size_t) t * K + i] = (t * K + i) % E;   // (experts 1, 3, 7 are CPU lanes)
+                    w[(size_t) t * K + i] = uw(rng);
+                }
+            for (float& v : x) v = nd(rng);
+
+            std::vector<unsigned long long> gp;
+            std::vector<std::vector<int>> ent;
+            for (int t = 0; t < T; ++t)
+                for (int i = 0; i < K; ++i) {
+                    const int e = t * 8 + i;
+                    const unsigned long long p = tab[(size_t) top[(size_t) t * K + i]];
+                    if (p == 0ull) continue;
+                    size_t g = 0;
+                    while (g < gp.size() && gp[(size_t) g] != p) ++g;
+                    if (g == gp.size()) {
+                        gp.push_back(p);
+                        ent.emplace_back();
+                    }
+                    ent[g].push_back(e);
+                }
+            std::vector<int> gs, ge;
+            for (const auto& v : ent) {
+                gs.push_back((int) ge.size());
+                ge.insert(ge.end(), v.begin(), v.end());
+            }
+            gs.push_back((int) ge.size());
+
+            k::MboxReq* req = nullptr;
+            k::MboxResp* resp = nullptr;
+            unsigned* host_done = nullptr;
+            cudaHostAlloc((void**) &req, sizeof(*req), cudaHostAllocMapped);
+            cudaHostAlloc((void**) &resp, sizeof(*resp), cudaHostAllocMapped);
+            cudaHostAlloc((void**) &host_done, sizeof(unsigned), cudaHostAllocMapped);
+            std::memset(req, 0xA5, sizeof(*req));
+            std::memset(resp, 0xA5, sizeof(*resp));
+            *host_done = 0u;
+            resp->seq = 0x5a5a5a5au;
+
+            int* d_top = dev(top);
+            float *d_w = dev(w), *d_x = dev(x);
+            unsigned long long *d_pp0 = nullptr, *d_pp1 = nullptr, *d_gp1 = nullptr;
+            float *d_pw0 = nullptr, *d_pw1 = nullptr;
+            int *d_gs1 = nullptr, *d_ge1 = nullptr, *d_ng1 = nullptr;
+            unsigned *d_cnt0 = nullptr, *d_cnt1 = nullptr;
+            cudaMalloc(&d_pp0, P * sizeof(unsigned long long));
+            cudaMalloc(&d_pp1, P * sizeof(unsigned long long));
+            cudaMalloc(&d_gp1, P * sizeof(unsigned long long));
+            cudaMalloc(&d_pw0, P * sizeof(float));
+            cudaMalloc(&d_pw1, P * sizeof(float));
+            cudaMalloc(&d_gs1, (P + 1) * sizeof(int));
+            cudaMalloc(&d_ge1, P * sizeof(int));
+            cudaMalloc(&d_ng1, sizeof(int));
+            cudaMalloc(&d_cnt0, (size_t) E * sizeof(unsigned));
+            cudaMalloc(&d_cnt1, (size_t) E * sizeof(unsigned));
+            cudaMemset(d_cnt0, 0, (size_t) E * sizeof(unsigned));
+            cudaMemset(d_cnt1, 0, (size_t) E * sizeof(unsigned));
+
+            ok &= k::plan_dev(d_top, d_w, T, K, d_tab, scale, d_pp0, d_pw0, d_cnt0, nullptr, nullptr, nullptr, nullptr, 0);
+            ok &= k::plan_publish(d_top, d_w, d_x, T, K, dim, d_tab, scale, d_pp1, d_pw1, d_cnt1, d_gp1, d_gs1,
+                                  d_ge1, d_ng1, req, resp, host_done, seq, 0);
+            ok &= cudaDeviceSynchronize() == cudaSuccess;
+
+            const auto hpp0 = host(d_pp0, (size_t) T * 8), hpp1 = host(d_pp1, (size_t) T * 8);
+            const auto hpw0 = host(d_pw0, (size_t) T * 8), hpw1 = host(d_pw1, (size_t) T * 8);
+            const auto hcnt0 = host(d_cnt0, (size_t) E), hcnt1 = host(d_cnt1, (size_t) E);
+            ok &= hpp0 == hpp1;
+            ok &= std::memcmp(hpw0.data(), hpw1.data(), hpw0.size() * sizeof(float)) == 0;
+            ok &= hcnt0 == hcnt1;
+
+            ok &= req->seq == seq && req->T == T && req->K == K && req->dim == dim && req->has_miss == 1;
+            bool same_req = true;
+            for (int t = 0; t < T; ++t)
+                for (int i = 0; i < K; ++i) {
+                    same_req &= req->top[t][i] == top[(size_t) t * K + i];
+                    same_req &= std::memcmp(&req->w[t][i], &w[(size_t) t * K + i], sizeof(float)) == 0;
+                }
+            ok &= same_req;
+            ok &= std::memcmp(req->x, x.data(), (size_t) T * dim * sizeof(float)) == 0;
+
+            const auto hng = host(d_ng1, 1);
+            ok &= hng[0] == (int) gp.size();
+            if (hng[0] >= 0 && hng[0] <= (int) P) {
+                const auto hgp = host(d_gp1, (size_t) hng[0]);
+                const auto hgs = host(d_gs1, (size_t) hng[0] + 1);
+                if (hgs.back() >= 0 && hgs.back() <= (int) P) {
+                    const auto hge = host(d_ge1, (size_t) hgs.back());
+                    ok &= hgp == gp && hgs == gs && hge == ge;
+                } else {
+                    ok = false;
+                }
+                for (const auto& g : hgp) ok &= g != 0ull;   // (CPU-lane experts are not grouped)
+            } else {
+                ok = false;
+            }
+            ok &= resp->seq == 0x5a5a5a5au;   // (a miss: no device self-answer)
+            check(ok, "a miss: x copied, groups skip 0, resp not self-answered");
+
+            for (void* p : {(void*) d_top, (void*) d_w, (void*) d_x, (void*) d_pp0, (void*) d_pp1, (void*) d_gp1,
+                            (void*) d_pw0, (void*) d_pw1, (void*) d_gs1, (void*) d_ge1, (void*) d_ng1,
+                            (void*) d_cnt0, (void*) d_cnt1})
+                cudaFree(p);
+            cudaFreeHost(req);
+            cudaFreeHost(resp);
+            cudaFreeHost(host_done);
+        }
+        cudaFree(d_tab);
+    }
     // ---- wait_pull
     std::printf("wait_pull\n");
     {

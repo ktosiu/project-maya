@@ -7969,11 +7969,16 @@ bool rdna3_expert_device(bool allow_gfx1151 = true, bool allow_gfx906 = false) {
 // to end: the expert bench's sweep (--exact, gu22/down18) found it bit-identical to the original kernel on gfx1100 and
 // gfx1151 and 1.34-1.43x (gfx1100, device memory) / 1.12x (gfx1151, pinned host memory) faster at 4-8 experts a call
 bool gu22_tuned() {
-    static const bool on = [] {
+    static const int env_v = [] {
         const char* v = std::getenv("MAYA_GLM_GU22_TUNED");
-        return v && v[0] == '1';
+        return v ? (v[0] == '1' ? 1 : 0) : -1;
     }();
-    return on;
+    if (env_v >= 0) return env_v == 1;
+    int device = 0;
+    hipDeviceProp_t prop{};
+    if (hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties(&prop, device) == hipSuccess)
+        return std::strncmp(prop.gcnArchName, "gfx120", 6) == 0;
+    return false;
 }
 // Which kernel IQ2_S gate/up ran, once per device and call path (0 the token path, 1 the window's multi-token launch):
 // the engine's own record that MAYA_GLM_GU22_TUNED reached the dispatch - or did not

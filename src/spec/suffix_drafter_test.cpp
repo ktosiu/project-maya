@@ -137,5 +137,23 @@ int main(int argc, char** argv) {
         return 0;
     }
     unit_tests();
+    {   // cross-request propose_from, sentinel boundary (-1), and append_capped compaction
+        maya::spec::SuffixDrafter xr(3, 32, 32);
+        const int32_t r1[] = {10, 20, 30, 40, 50, 60, -1, 10, 20, 30, 77, 88, 99};
+        xr.append_capped(r1, sizeof(r1) / sizeof(r1[0]));
+        const int32_t ctx[] = {1, 2, 10, 20, 30};
+        int32_t out[8] = {};
+        const int k = xr.propose_from(ctx, 5, 8, out);
+        if (!(k == 3 && out[0] == 77 && out[1] == 88 && out[2] == 99 && xr.last_match() == 3)) ++g_fail;
+        const int32_t ctx2[] = {30, 40, 50};
+        const int k2 = xr.propose_from(ctx2, 3, 8, out);
+        if (!(k2 == 1 && out[0] == 60 && xr.last_match() == 3)) ++g_fail;
+        for (int i = 0; i < 40; ++i) xr.append_capped(1000 + i);
+        if (!(xr.size() <= 32)) ++g_fail;
+        const int32_t ctx3[] = {1030, 1031, 1032};
+        const int k3 = xr.propose_from(ctx3, 3, 4, out);
+        if (!(k3 == 4 && out[0] == 1033 && out[3] == 1036)) ++g_fail;
+    }
+    if (!g_fail) std::puts("suffix_drafter cross-request: ok");
     return g_fail ? 1 : 0;
 }

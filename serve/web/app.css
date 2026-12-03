@@ -155,6 +155,9 @@
 
 /* ---------------------------------------------------------------- the chat */
 .chat, .mon { position: relative; flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; }
+/* the Metrics view: the dashboard page (/dash) in the shell - the sidebar stays, the frame fills the column */
+.mon--metrics { overflow: hidden; }
+.metrics-frame { flex: 1; width: 100%; min-height: 0; border: 0; display: block; background: var(--st-bg); }
 .chat-head { height: 56px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 12px 0 14px; }
 .chat-head__left, .chat-head__right { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .model-btn { display: flex; align-items: center; gap: 6px; height: 40px; padding: 0 10px; border: 0; border-radius: var(--st-r-row);

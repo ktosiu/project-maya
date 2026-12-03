@@ -1,3 +1,8 @@
+> **SGN fork of Project Maya** — this branch is upstream Maya `v1.1.93` plus the SGN fork's feature work,
+> delivered as one summary commit. The complete list of differences is in
+> [`docs/v1.1.93-diff-sgn.md`](docs/v1.1.93-diff-sgn.md); upstream's own documentation, workflows and
+> agent files are otherwise unchanged.
+
 <p align="center">English | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.pt-BR.md">Português</a></p>
 
 <p align="center"><img src="assets/maya-logo.png" width="128" alt="Maya logo"></p>

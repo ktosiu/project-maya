@@ -1,5 +1,6 @@
 // src/mm3/mm3_kernels.cu - maya-mm3's kernels around the EXL3 matrices (the interface: mm3_kernels.cuh).
 #include "mm3_kernels.cuh"
+#include "maya/kernels/lane_xor.hpp"   // RDNA register DPP reductions
 
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP)
@@ -65,8 +66,26 @@ __device__ __forceinline__ float wave64_max(float v) {
 }
 #else
 __device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    v += maya_lane_xor<16>(v);
+    v += maya_lane_xor<8>(v);
+    v += maya_lane_xor<4>(v);
+    v += maya_lane_xor<2>(v);
+    v += maya_lane_xor<1>(v);
+    return v;
+}
+__device__ __forceinline__ float warp_max(float v) {
+    v = fmaxf(v, maya_lane_xor<16>(v));
+    v = fmaxf(v, maya_lane_xor<8>(v));
+    v = fmaxf(v, maya_lane_xor<4>(v));
+    v = fmaxf(v, maya_lane_xor<2>(v));
+    v = fmaxf(v, maya_lane_xor<1>(v));
+    return v;
+}
+__device__ __forceinline__ float warp_max8(float v) {
+    v = fmaxf(v, maya_lane_xor<8>(v));
+    v = fmaxf(v, maya_lane_xor<4>(v));
+    v = fmaxf(v, maya_lane_xor<2>(v));
+    v = fmaxf(v, maya_lane_xor<1>(v));
     return v;
 }
 #endif
@@ -101,8 +120,7 @@ __device__ float block_absmax(float v, float* red) {
     v = wave64_max(v);
     const int w = threadIdx.x >> 6, l = threadIdx.x & 63, nw = blockDim.x >> 6;
 #else
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    v = warp_max(v);
     const int w = threadIdx.x >> 5, l = threadIdx.x & 31, nw = blockDim.x >> 5;
 #endif
     __syncthreads();
@@ -203,25 +221,33 @@ __device__ __forceinline__ void had128w(float* v, int lane) {
     v[1] = d0 + d1;
     v[2] = s0 - s1;
     v[3] = d0 - d1;
-#pragma unroll
-    for (int m = 1; m < 32; m <<= 1) {
+    auto step = [&]<int M>() {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float o = __shfl_xor_sync(0xffffffffu, v[i], m);
-            v[i] = (lane & m) ? o - v[i] : v[i] + o;
+            const float o = maya_lane_xor<M>(v[i]);
+            v[i] = (lane & M) ? o - v[i] : v[i] + o;
         }
-    }
+    };
+    step.template operator()<1>();
+    step.template operator()<2>();
+    step.template operator()<4>();
+    step.template operator()<8>();
+    step.template operator()<16>();
 #pragma unroll
     for (int i = 0; i < 4; ++i) v[i] *= 0.088388347648f;
 }
 // the same transform of the 128 values a block of 128 threads holds one each (value threadIdx.x); sh: 128 floats
 __device__ float had_block(float v, float* sh) {
     const int d = threadIdx.x, lane = d & 31;
-#pragma unroll
-    for (int m = 1; m < 32; m <<= 1) {
-        const float o = __shfl_xor_sync(0xffffffffu, v, m);
-        v = (lane & m) ? o - v : v + o;
-    }
+    auto step = [&]<int M>() {
+        const float o = maya_lane_xor<M>(v);
+        v = (lane & M) ? o - v : v + o;
+    };
+    step.template operator()<1>();
+    step.template operator()<2>();
+    step.template operator()<4>();
+    step.template operator()<8>();
+    step.template operator()<16>();
     __syncthreads();
     sh[d] = v;
     __syncthreads();
@@ -307,8 +333,7 @@ __device__ void put_row(float v, int fmt, bool rot, uint8_t* code, uint8_t* sc, 
         }
     } else if (fmt == kKvFp8) {
         float am = fabsf(v);
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        am = warp_max(am);
         int e = -127;
         if (am > 0.0f) {
             const uint32_t b = __float_as_uint(am / 448.0f);
@@ -325,8 +350,7 @@ __device__ void put_row(float v, int fmt, bool rot, uint8_t* code, uint8_t* sc, 
         }
     } else {   // kKvFp4
         float am = fabsf(v);
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        am = warp_max8(am);
         const uint32_t sb = e4m3_enc(fmaxf(am / 6.0f, 0.001953125f));
         const float s = e4m3_dec(sb);
         const uint32_t c = e2m1_code(e2m1_rt(fminf(fmaxf(v / s, -6.0f), 6.0f)));
@@ -438,8 +462,7 @@ __global__ void __launch_bounds__(256) block_scores_kernel(const float* iq, cons
                 best = fmaxf(best, dot);
             }
         }
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, o));
+        best = warp_max8(best);
         if (s == 0 && qi < nq) bs[((size_t) h * T + t0 + qi) * nblk + b] = best;
     }
     // (blocks past the tile's last query's stay unwritten: select_blocks reads only blocks <= its query's)
@@ -489,8 +512,7 @@ __global__ void __launch_bounds__(256) block_scores_tok_kernel(const float* iq, 
         bs[(size_t) v * nblk + b] = best;
     }
 #else
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, o));
+    best = warp_max(best);
     if ((tid & 31) == 0) red[tid >> 5] = best;
     __syncthreads();
     if (tid < Hi) bs[(size_t) tid * nblk + b] = fmaxf(red[2 * tid], red[2 * tid + 1]);
@@ -575,8 +597,7 @@ __global__ void __launch_bounds__(256) block_scores_wide_kernel(const float* iq,
         }
 #pragma unroll
         for (int a = 0; a < 4; ++a) {
-#pragma unroll
-            for (int o = 8; o > 0; o >>= 1) best[a] = fmaxf(best[a], __shfl_xor_sync(0xffffffffu, best[a], o));
+            best[a] = warp_max8(best[a]);
             const int v = tv * 4 + a, qi = v / Hi, h = v % Hi;
             if (tk == 0 && qi < nq) bs[((size_t) h * T + t0 + qi) * nblk + b] = best[a];
         }
@@ -1204,6 +1225,96 @@ __global__ void __launch_bounds__(kPlanEnt) plan_dev_kernel(const int* __restric
     for (int e = 0; e < n; ++e)
         if (gof[e] >= 0) grp_ent[fill[gof[e]]++] = e;
     *n_groups = ng;
+}
+
+// ------------------------------------------------------------------ plan + async mailbox publish
+// (plan_dev_kernel's exact plan / grouping, plus one system-fenced request in the host-mapped ring; a layer with
+//  no CPU-lane miss is answered on the device so the host never waits for it)
+__global__ void __launch_bounds__(kPlanEnt) plan_publish_kernel(
+    const int* __restrict__ top, const float* __restrict__ w, const float* __restrict__ x, int T, int K, int dim,
+    const unsigned long long* __restrict__ tab, float scale, unsigned long long* plan_ptr, float* plan_w,
+    unsigned* counts, unsigned long long* grp_ptr, int* grp_start, int* grp_ent, int* n_groups, MboxReq* req,
+    MboxResp* resp, const unsigned* host_done, unsigned seq) {
+    __shared__ unsigned long long pp[kPlanEnt], gp[kPlanEnt];
+    __shared__ int cnt[kPlanEnt], gof[kPlanEnt], fill[kPlanEnt + 1], s_miss;
+    if (threadIdx.x == 0) s_miss = 0;
+    __syncthreads();
+    const int n = T * 8;
+    for (int e = threadIdx.x; e < n; e += blockDim.x) {
+        const int t = e >> 3, i = e & 7;
+        unsigned long long p = 0ull;
+        float wt = 0.0f;
+        if (i < K) {
+            const int xe = top[t * K + i];
+            p = tab[xe];
+            wt = __fmul_rn(w[t * K + i], scale);
+            if (counts != nullptr) atomicAdd(counts + xe, 1u);
+            if (p == 0ull) s_miss = 1;
+        }
+        plan_ptr[e] = p;
+        plan_w[e] = wt;
+        pp[e] = p;
+    }
+    __syncthreads();
+    if (grp_ptr != nullptr && threadIdx.x == 0) {
+        int ng = 0;
+        for (int e = 0; e < n; ++e) {
+            gof[e] = -1;
+            const unsigned long long p = pp[e];
+            if (p == 0ull) continue;
+            int g = 0;
+            while (g < ng && gp[g] != p) ++g;
+            if (g == ng) {
+                gp[ng] = p;
+                cnt[ng++] = 0;
+            }
+            ++cnt[g];
+            gof[e] = g;
+        }
+        fill[0] = 0;
+        for (int g = 0; g < ng; ++g) {
+            grp_ptr[g] = gp[g];
+            grp_start[g] = fill[g];
+            fill[g + 1] = fill[g] + cnt[g];
+        }
+        grp_start[ng] = fill[ng];
+        for (int e = 0; e < n; ++e)
+            if (gof[e] >= 0) grp_ent[fill[gof[e]]++] = e;
+        *n_groups = ng;
+    }
+    __syncthreads();
+    if (req != nullptr) {
+        const int nw = T * K;
+        for (int e = threadIdx.x; e < nw; e += blockDim.x) {
+            const int t = e / K, i = e - t * K;
+            req->top[t][i] = top[t * K + i];
+            req->w[t][i] = w[t * K + i];
+        }
+        if (s_miss != 0 && x != nullptr) {
+            const int nx = T * dim;
+            for (int e = threadIdx.x; e < nx; e += blockDim.x) {
+                const int t = e / dim;
+                req->x[t][e - t * dim] = x[e];
+            }
+        }
+        if (threadIdx.x == 0) {
+            req->T = T;
+            req->K = K;
+            req->dim = dim;
+            req->has_miss = s_miss;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence_system();
+            *(volatile unsigned*) &req->seq = seq;
+        }
+    }
+    if (threadIdx.x == 0 && s_miss == 0 && resp != nullptr &&
+        (host_done == nullptr || (int) (seq - *(const volatile unsigned*) host_done) < kMboxRing / 2)) {
+        for (int t = 0; t < T; ++t) resp->cpu[t] = 0;
+        __threadfence_system();
+        *(volatile unsigned*) &resp->seq = seq;
+    }
 }
 
 __device__ __forceinline__ float swoai(float g, float u, float alpha, float limit) {
@@ -2288,6 +2399,17 @@ bool plan_dev(const int* top, const float* w, int T, int K, const unsigned long 
     plan_dev_kernel<<<1, kPlanEnt, 0, s>>>(top, w, T, K, tab, scale, plan_ptr, plan_w, counts, grp_ptr, grp_start,
                                            grp_ent, n_groups);
     check("plan_dev");
+    return true;
+}
+
+bool plan_publish(const int* top, const float* w, const float* x, int T, int K, int dim,
+                  const unsigned long long* tab, float scale, unsigned long long* plan_ptr, float* plan_w,
+                  unsigned* counts, unsigned long long* grp_ptr, int* grp_start, int* grp_ent, int* n_groups,
+                  MboxReq* req, MboxResp* resp, const unsigned* host_done, unsigned seq, cudaStream_t s) {
+    if (T < 1 || T > kMboxWin || K < 1 || K > kMboxK || dim < 1 || dim > kMboxDim) return false;
+    plan_publish_kernel<<<1, kPlanEnt, 0, s>>>(top, w, x, T, K, dim, tab, scale, plan_ptr, plan_w, counts, grp_ptr,
+                                               grp_start, grp_ent, n_groups, req, resp, host_done, seq);
+    check("plan_publish");
     return true;
 }
 
